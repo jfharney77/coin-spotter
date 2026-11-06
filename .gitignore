@@ -7,3 +7,4 @@ Payload/
 *.ipa
 xcodebuild.log
 .DS_Store
+build-output/
