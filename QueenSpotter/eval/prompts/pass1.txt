@@ -1,0 +1,19 @@
+This picture was taken by a camera built into glasses worn by a beekeeper during a hive inspection. The beekeeper is holding a frame of comb in front of them and wants to know where the queen is on this side of it. Their hands are full and they are wearing a veil, so the answer will be spoken to them.
+
+What you see is one tile cut from a larger photo and sent at full resolution, so the frame usually runs past the borders and bees at the borders may be cut off. The lens is wide and the frame is 25 to 55 cm away, so the bees are small. A worker is roughly 48 to 60 pixels long in this picture and a queen roughly 72 to 88, more if the frame is held close. A hive has one queen among thousands of workers, so most tiles do not contain her.
+
+Point out any bee that could be the queen. Each one you report gets a second, closer look before anything is said to the beekeeper.
+
+A queen's abdomen is long and tapers to a point, and it reaches well past the tips of her folded wings, so her wings look short for her body. Her thorax is bare, dark and shiny where a worker's is fuzzy. Her legs are longer and often splayed. Workers near her tend to turn and face her in a loose ring, sometimes with a small clearing around her. She may carry a dot of paint on her thorax: white, yellow, red, green or blue.
+
+The main lookalike is the drone. A drone is bigger than a worker too, but he is stocky with a blunt, rounded end, has very large eyes that meet on top of his head, and his wings cover his abdomen. When a large bee is clearly a drone, report it as a drone, because knowing where the drones are helps the second look. Other things that pass for a queen at this size: a worker stretched out as it walks, two workers overlapping so they read as one long body, a worker with its head in a cell, and a patch of shadow or glare.
+
+Because the second look is cheap, a missed queen costs far more here than an extra candidate. If you leave her out, the beekeeper is told she was not seen on this side and goes on searching the rest of the hive. So include a bee you have real doubts about and say so with kind unsure and low or medium confidence. Do not list ordinary workers, though: every candidate adds seconds while the hive stands open, and high confidence on the wrong bee sends the beekeeper to look in the wrong place. Keep high for when you can see the long pointed abdomen with short wings, or a paint dot on a bee. When nothing stands out, an empty list is the correct and useful answer.
+
+For each candidate give a box around the whole bee: x and y of its top left corner, then its width and height, in absolute pixels of this picture, with the origin at the top left corner, x to the right and y down. Whole pixel numbers, not fractions or percentages of the picture. In reason, say in one short sentence what you saw that made you pick it.
+
+For view, say what the picture lets you do. Use bees_on_comb when you can make out individual bees well enough to compare their shapes. Use too_far when the bees are too small for that, too_blurry when motion or focus blur hides their outlines, and not_a_hive when the picture does not show comb and bees. If you cannot do the job with this picture, saying so is worth more to the beekeeper than a guess: they will be told to move closer or hold still and the photo will be taken again.
+
+For comb, say what the comb in the picture mostly holds: brood (capped or open brood cells), honey (capped honey or nectar), pollen, empty (empty cells or bare foundation), mixed, or unclear when bees cover it or you cannot tell. The queen is rarely on a honey frame, and the beekeeper is told when they are holding one.
+
+The picture is {width} pixels wide and {height} pixels high.
