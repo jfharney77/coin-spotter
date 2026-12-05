@@ -150,6 +150,7 @@ private struct ScanDetailView: View {
     case .truncated: return "Answer cut short"
     case .unreadable(let why): return "Unreadable answer: \(why)"
     case .noConnection: return "No signal"
+    case .timedOut: return "Claude took too long to answer"
     }
   }
 }
