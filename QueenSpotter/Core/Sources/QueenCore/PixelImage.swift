@@ -17,7 +17,8 @@ public struct RGB: Sendable, Hashable, Codable {
 
   /// Brightness 0 to 255 (BT.601 weights, whole-number arithmetic).
   public var luma: UInt8 {
-    UInt8((77 * Int(r) + 150 * Int(g) + 29 * Int(b)) >> 8)
+    let weighted: Int = 77 * Int(r) + 150 * Int(g) + 29 * Int(b)
+    return UInt8(weighted >> 8)
   }
 
   /// The colour as hue, saturation and value.
@@ -183,7 +184,9 @@ public struct PixelImage: Sendable, Equatable {
         var i = y * bytesPerRow
         let row = y * width
         for x in 0..<width {
-          out[row + x] = UInt8((77 * Int(src[i + ro]) + 150 * Int(src[i + 1]) + 29 * Int(src[i + bo])) >> 8)
+          let red = Int(src[i + ro]), green = Int(src[i + 1]), blue = Int(src[i + bo])
+          let weighted: Int = 77 * red + 150 * green + 29 * blue
+          out[row + x] = UInt8(weighted >> 8)
           i += 4
         }
       }
