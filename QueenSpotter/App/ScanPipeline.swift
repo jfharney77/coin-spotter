@@ -10,8 +10,24 @@ import QueenCore
 
 /// What the wearer has chosen in Settings, as the pipeline needs it.
 struct ScanSettings: Sendable, Equatable {
+  /// The key for the chosen provider.
   var apiKey = ""
+  /// The Claude model, when the provider is Anthropic.
   var model = Tuning.defaultModel
+  var provider = LLMProvider.anthropic
+  /// The model id, when the provider is OpenRouter.
+  var openRouterModel = Tuning.openRouterDefaultModel
+
+  /// The provider and model requests go to.
+  var backend: LLMBackend {
+    switch provider {
+    case .anthropic:
+      return .anthropic(model)
+    case .openRouter:
+      let id = openRouterModel.trimmingCharacters(in: .whitespacesAndNewlines)
+      return .openRouter(model: id.isEmpty ? Tuning.openRouterDefaultModel : id)
+    }
+  }
   /// The queen carries a paint dot, so the dot finder should run.
   var queenMarked = true
   /// Her colour, or `.any`.
@@ -606,7 +622,7 @@ actor ScanPipeline {
         date: started, source: source, captureSeconds: captureSeconds,
         totalSeconds: Date().timeIntervalSince(started), photoFile: nil, tiles: outcome.tiles,
         result: outcome.result, assessment: assessment, spoken: spoken,
-        model: outcome.model.id, costDollars: outcome.model.dollars(for: outcome.result.usage),
+        model: outcome.backend.modelID, costDollars: outcome.backend.dollars(for: outcome.result.usage),
         mark: nil),
       photoData)
     emit(.scanFinished(record))
@@ -618,7 +634,7 @@ actor ScanPipeline {
   private struct Outcome {
     var result: ScanResult
     var tiles = 0
-    var model: ClaudeModel
+    var backend: LLMBackend
   }
 
   /// The dot check, then (unless a dot was confirmed) pass 1 and pass 2.
@@ -638,7 +654,7 @@ actor ScanPipeline {
     _ original: PixelImage, source: PhotoSource, streamDot: DotCandidate?, scan: Int?
   ) async -> Outcome {
     let settings = self.settings
-    let model = settings.model
+    let backend = settings.backend
     let key = settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
 
     // A picture much larger than the glasses' own photo (a library picture
@@ -649,7 +665,7 @@ actor ScanPipeline {
     let photo = factor > 1 ? original.downscaledBox(by: factor) : original
 
     var outcome = Outcome(
-      result: ScanResult(time: clock(), photoSize: photo.size, dotOnly: source == .streamFrame), model: model)
+      result: ScanResult(time: clock(), photoSize: photo.size, dotOnly: source == .streamFrame), backend: backend)
 
     let emit = self.emit
     let offline: @Sendable () -> Void
@@ -661,7 +677,7 @@ actor ScanPipeline {
     // Every reply is priced as it arrives, so a scan that is abandoned or
     // dropped later still shows in the session total.
     let spent: @Sendable (ClaudeHTTPReply) -> Void = { reply in
-      let dollars = model.dollars(for: ClaudeRequests.usage(fromReply: reply.body))
+      let dollars = backend.dollars(for: LLMRequests.usage(fromReply: reply.body, backend: backend))
       if dollars > 0 { emit(.spent(dollars)) }
     }
 
@@ -676,7 +692,7 @@ actor ScanPipeline {
       } else if let crop = photo.paddedCrop(crops.close),
         let jpeg = codec.jpeg(crop, crop.bounds, crops.closeSentSize)
       {
-        var request = ClaudeRequests.confirmDot(apiKey: key, model: model, cropJPEG: jpeg)
+        var request = LLMRequests.confirmDot(apiKey: key, backend: backend, cropJPEG: jpeg)
         request.timeout = Tuning.dotRequestTimeout
         emit(.requestsSent(1))
         do {
@@ -684,13 +700,13 @@ actor ScanPipeline {
           // straight away as a possible marked queen, unconfirmed.
           let reply = try await client.send(request, queueUntil: Date(), onOffline: offline, onReply: spent)
           do {
-            let parsed = try ClaudeRequests.parseVerify(
-              status: reply.status, body: reply.body, retryAfter: reply.retryAfter)
+            let parsed = try LLMRequests.parseVerify(
+              backend: backend, status: reply.status, body: reply.body, retryAfter: reply.retryAfter)
             confirmation.result = parsed.result
             outcome.result.usage = outcome.result.usage + parsed.usage
           } catch {
             dotFailure = Self.failure(from: error)
-            outcome.result.usage = outcome.result.usage + ClaudeRequests.usage(fromReply: reply.body)
+            outcome.result.usage = outcome.result.usage + LLMRequests.usage(fromReply: reply.body, backend: backend)
           }
         } catch {
           dotFailure = Self.failure(from: error)
@@ -743,7 +759,7 @@ actor ScanPipeline {
     for tile in tiles {
       guard let jpeg = codec.jpeg(photo, tile.rect, nil) else { continue }
       sent.append(
-        (tile, ClaudeRequests.locate(apiKey: key, model: model, tileJPEG: jpeg, tileSize: tile.rect.size)))
+        (tile, LLMRequests.locate(apiKey: key, backend: backend, tileJPEG: jpeg, tileSize: tile.rect.size)))
     }
     outcome.tiles = sent.count
     guard !sent.isEmpty else {
@@ -762,14 +778,14 @@ actor ScanPipeline {
         firstFailure = firstFailure ?? failure
       case .success(let reply):
         do {
-          let parsed = try ClaudeRequests.parseLocate(
-            status: reply.status, body: reply.body, tileSize: sent[index].tile.rect.size,
+          let parsed = try LLMRequests.parseLocate(
+            backend: backend, status: reply.status, body: reply.body, tileSize: sent[index].tile.rect.size,
             retryAfter: reply.retryAfter)
           replies.append(Geometry.TileReply(tile: sent[index].tile, result: parsed.result))
           outcome.result.usage = outcome.result.usage + parsed.usage
         } catch {
           firstFailure = firstFailure ?? Self.failure(from: error)
-          outcome.result.usage = outcome.result.usage + ClaudeRequests.usage(fromReply: reply.body)
+          outcome.result.usage = outcome.result.usage + LLMRequests.usage(fromReply: reply.body, backend: backend)
         }
       }
     }
@@ -796,7 +812,7 @@ actor ScanPipeline {
         let context = codec.jpeg(contextCrop, contextCrop.bounds, nil)
       else { continue }
       verifying.append(
-        (index, ClaudeRequests.verify(apiKey: key, model: model, closeCropJPEG: close, contextCropJPEG: context)))
+        (index, LLMRequests.verify(apiKey: key, backend: backend, closeCropJPEG: close, contextCropJPEG: context)))
     }
     if !verifying.isEmpty {
       emit(.status("Checking \(verifying.count) candidate\(verifying.count == 1 ? "" : "s")"))
@@ -806,13 +822,13 @@ actor ScanPipeline {
       for (position, outcomeOfSend) in verified.enumerated() {
         // A failed check leaves `verify` nil, which Evidence reads as "not checked".
         guard case .success(let reply) = outcomeOfSend else { continue }
-        if let parsed = try? ClaudeRequests.parseVerify(
-          status: reply.status, body: reply.body, retryAfter: reply.retryAfter)
+        if let parsed = try? LLMRequests.parseVerify(
+          backend: backend, status: reply.status, body: reply.body, retryAfter: reply.retryAfter)
         {
           candidates[verifying[position].index].verify = parsed.result
           outcome.result.usage = outcome.result.usage + parsed.usage
         } else {
-          outcome.result.usage = outcome.result.usage + ClaudeRequests.usage(fromReply: reply.body)
+          outcome.result.usage = outcome.result.usage + LLMRequests.usage(fromReply: reply.body, backend: backend)
         }
       }
     }

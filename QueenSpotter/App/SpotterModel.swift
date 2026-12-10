@@ -82,7 +82,21 @@ final class SpotterModel {
 
   // MARK: Settings
 
+  /// Which service photos are sent to.
+  var provider: LLMProvider {
+    didSet { UserDefaults.standard.set(provider.rawValue, forKey: "llmProvider"); applySettings() }
+  }
+  /// The Anthropic API key.
   var apiKey: String { didSet { KeyStore.save(apiKey); applySettings() } }
+  var openRouterKey: String {
+    didSet { KeyStore.save(openRouterKey, account: KeyStore.openRouterAccount); applySettings() }
+  }
+  /// The OpenRouter model id, such as "anthropic/claude-opus-5.5".
+  var openRouterModel: String {
+    didSet { UserDefaults.standard.set(openRouterModel, forKey: "openRouterModel"); applySettings() }
+  }
+  /// The key for the chosen provider.
+  var activeKey: String { provider == .openRouter ? openRouterKey : apiKey }
   var claudeModel: ClaudeModel {
     didSet { UserDefaults.standard.set(claudeModel.rawValue, forKey: "claudeModel"); applySettings() }
   }
@@ -112,7 +126,7 @@ final class SpotterModel {
     case .idle, .stopped: return false
     }
   }
-  var needsApiKey: Bool { apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+  var needsApiKey: Bool { activeKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
   var lastRecord: ScanRecord? { history.first }
 
   @ObservationIgnored private let wearables: WearablesInterface
@@ -184,7 +198,10 @@ final class SpotterModel {
     self.deviceSelector = AutoDeviceSelector(wearables: wearables)
     self.registrationState = wearables.registrationState
     let defaults = UserDefaults.standard
+    self.provider = defaults.string(forKey: "llmProvider").flatMap(LLMProvider.init(rawValue:)) ?? .anthropic
     self.apiKey = KeyStore.load()
+    self.openRouterKey = KeyStore.load(KeyStore.openRouterAccount)
+    self.openRouterModel = defaults.string(forKey: "openRouterModel") ?? Tuning.openRouterDefaultModel
     self.claudeModel =
       defaults.string(forKey: "claudeModel").flatMap(ClaudeModel.init(rawValue:)) ?? Tuning.defaultModel
     self.queenMarked = defaults.object(forKey: "queenMarked") as? Bool ?? true
@@ -755,8 +772,8 @@ final class SpotterModel {
 
   private func applySettings() {
     let settings = ScanSettings(
-      apiKey: apiKey, model: claudeModel, queenMarked: queenMarked, markColour: markColour,
-      automaticCapture: automaticCapture)
+      apiKey: activeKey, model: claudeModel, provider: provider, openRouterModel: openRouterModel,
+      queenMarked: queenMarked, markColour: markColour, automaticCapture: automaticCapture)
     Task { await pipeline.apply(settings) }
   }
 

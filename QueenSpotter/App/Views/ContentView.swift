@@ -78,7 +78,7 @@ struct ContentView: View {
       }
 
       if model.needsApiKey {
-        Text("Add your Anthropic API key in Settings. Until then only paint dots are spotted, as a possible marked queen.")
+        Text("Add your API key in Settings. Until then only paint dots are spotted, as a possible marked queen.")
           .foregroundStyle(.secondary)
       }
       if !model.hasActiveDevice && !model.isRunning {

@@ -532,20 +532,30 @@ public struct TokenUsage: Sendable, Hashable, Codable {
   public var outputTokens: Int
   /// Number of API requests these counts cover.
   public var requests: Int
+  /// What the provider said these requests cost, in US dollars, when it says
+  /// (OpenRouter returns `usage.cost`). Nil when the cost has to be worked out
+  /// from token counts and a price table.
+  public var reportedDollars: Double?
 
-  public init(inputTokens: Int = 0, outputTokens: Int = 0, requests: Int = 0) {
+  public init(inputTokens: Int = 0, outputTokens: Int = 0, requests: Int = 0, reportedDollars: Double? = nil) {
     self.inputTokens = inputTokens
     self.outputTokens = outputTokens
     self.requests = requests
+    self.reportedDollars = reportedDollars
   }
 
   public static let zero = TokenUsage()
 
   public static func + (a: TokenUsage, b: TokenUsage) -> TokenUsage {
-    TokenUsage(
+    var dollars: Double?
+    if a.reportedDollars != nil || b.reportedDollars != nil {
+      dollars = (a.reportedDollars ?? 0) + (b.reportedDollars ?? 0)
+    }
+    return TokenUsage(
       inputTokens: a.inputTokens + b.inputTokens,
       outputTokens: a.outputTokens + b.outputTokens,
-      requests: a.requests + b.requests)
+      requests: a.requests + b.requests,
+      reportedDollars: dollars)
   }
 }
 

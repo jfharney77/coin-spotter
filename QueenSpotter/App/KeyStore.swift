@@ -1,11 +1,12 @@
 import Foundation
 import Security
 
-/// Keeps the Anthropic API key in the iOS Keychain.
+/// Keeps API keys in the iOS Keychain, one entry per provider.
 enum KeyStore {
-  private static let account = "anthropic-api-key"
+  static let anthropicAccount = "anthropic-api-key"
+  static let openRouterAccount = "openrouter-api-key"
 
-  private static var query: [String: Any] {
+  private static func query(_ account: String) -> [String: Any] {
     [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: Bundle.main.bundleIdentifier ?? "queenspotter",
@@ -13,8 +14,8 @@ enum KeyStore {
     ]
   }
 
-  static func load() -> String {
-    var lookup = query
+  static func load(_ account: String = anthropicAccount) -> String {
+    var lookup = query(account)
     lookup[kSecReturnData as String] = true
     lookup[kSecMatchLimit as String] = kSecMatchLimitOne
     var result: AnyObject?
@@ -24,10 +25,10 @@ enum KeyStore {
     return String(decoding: data, as: UTF8.self)
   }
 
-  static func save(_ key: String) {
-    SecItemDelete(query as CFDictionary)
+  static func save(_ key: String, account: String = anthropicAccount) {
+    SecItemDelete(query(account) as CFDictionary)
     guard !key.isEmpty else { return }
-    var item = query
+    var item = query(account)
     item[kSecValueData as String] = Data(key.utf8)
     // Readable while locked, because detection runs with the phone in a pocket.
     item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock

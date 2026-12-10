@@ -11,17 +11,33 @@ struct SettingsView: View {
     NavigationStack {
       Form {
         Section {
-          SecureField("Anthropic API key", text: $model.apiKey)
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-          Picker("Model", selection: $model.claudeModel) {
-            ForEach(ClaudeModel.allCases, id: \.self) { Text($0.displayName).tag($0) }
+          Picker("Provider", selection: $model.provider) {
+            ForEach(LLMProvider.allCases, id: \.self) { Text($0.displayName).tag($0) }
+          }
+          if model.provider == .openRouter {
+            SecureField("OpenRouter API key", text: $model.openRouterKey)
+              .textInputAutocapitalization(.never)
+              .autocorrectionDisabled()
+            TextField("Model", text: $model.openRouterModel, prompt: Text(Tuning.openRouterDefaultModel))
+              .textInputAutocapitalization(.never)
+              .autocorrectionDisabled()
+          } else {
+            SecureField("Anthropic API key", text: $model.apiKey)
+              .textInputAutocapitalization(.never)
+              .autocorrectionDisabled()
+            Picker("Model", selection: $model.claudeModel) {
+              ForEach(ClaudeModel.allCases, id: \.self) { Text($0.displayName).tag($0) }
+            }
           }
           LabeledContent("Cost this session") {
             Text(model.sessionCost, format: .currency(code: "USD"))
           }
         } footer: {
-          Text("Each photo is sent to Claude to find the queen. The key is stored in the iOS Keychain. The cost is worked out from the tokens each reply reports.")
+          if model.provider == .openRouter {
+            Text("Each photo is sent through OpenRouter to the model named here, which must accept images and JSON schema output. Photo tiles are sized for Claude; other models may shrink them and miss the queen. The key is stored in the iOS Keychain. The cost is the figure OpenRouter reports.")
+          } else {
+            Text("Each photo is sent to Claude to find the queen. The key is stored in the iOS Keychain. The cost is worked out from the tokens each reply reports.")
+          }
         }
 
         Section {

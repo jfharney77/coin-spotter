@@ -318,6 +318,15 @@ public enum ClaudeRequests {
     status: Int, body: Data, tileSize: PixelSize, retryAfter: String? = nil
   ) throws -> LocateReply {
     let (text, envelope) = try answerText(status: status, body: body, retryAfter: retryAfter)
+    return try locateReply(
+      fromAnswer: text, tileSize: tileSize, usage: envelope.tokenUsage, servedBy: envelope.model)
+  }
+
+  /// The provider-independent half of reading a pass 1 reply: `text` is the
+  /// JSON the model wrote, however it was wrapped on the wire.
+  static func locateReply(
+    fromAnswer text: String, tileSize: PixelSize, usage: TokenUsage, servedBy: String?
+  ) throws -> LocateReply {
     let raw = try decodeAnswer(RawLocate.self, from: text)
 
     // Without a view the app cannot tell a usable tile from a useless one,
@@ -341,7 +350,7 @@ public enum ClaudeRequests {
     return LocateReply(
       result: LocateResult(view: view, comb: comb, candidates: candidates),
       droppedCandidates: dropped,
-      usage: envelope.tokenUsage, servedBy: envelope.model)
+      usage: usage, servedBy: servedBy)
   }
 
   /// Reads a pass 2 or dot confirmation reply. Parameters as for `parseLocate`.
@@ -350,6 +359,11 @@ public enum ClaudeRequests {
     status: Int, body: Data, retryAfter: String? = nil
   ) throws -> VerifyReply {
     let (text, envelope) = try answerText(status: status, body: body, retryAfter: retryAfter)
+    return try verifyReply(fromAnswer: text, usage: envelope.tokenUsage, servedBy: envelope.model)
+  }
+
+  /// The provider-independent half of reading a pass 2 reply.
+  static func verifyReply(fromAnswer text: String, usage: TokenUsage, servedBy: String?) throws -> VerifyReply {
     let raw = try decodeAnswer(RawVerify.self, from: text)
 
     // An unknown label becomes "cannot tell": it claims nothing, so it can
@@ -364,7 +378,7 @@ public enum ClaudeRequests {
     let result = VerifyResult(
       label: label, confidence: confidence(raw.confidence),
       markVisible: markVisible, markColour: markColour, reason: raw.reason ?? "")
-    return VerifyReply(result: result, usage: envelope.tokenUsage, servedBy: envelope.model)
+    return VerifyReply(result: result, usage: usage, servedBy: servedBy)
   }
 
   /// Token counts from a reply body, or zero when it has none.
