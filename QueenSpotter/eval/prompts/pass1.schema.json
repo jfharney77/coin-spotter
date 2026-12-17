@@ -1,0 +1,85 @@
+{
+  "additionalProperties" : false,
+  "properties" : {
+    "candidates" : {
+      "items" : {
+        "additionalProperties" : false,
+        "properties" : {
+          "confidence" : {
+            "enum" : [
+              "high",
+              "medium",
+              "low"
+            ],
+            "type" : "string"
+          },
+          "height" : {
+            "description" : "In pixels.",
+            "type" : "integer"
+          },
+          "kind" : {
+            "enum" : [
+              "queen",
+              "drone",
+              "unsure"
+            ],
+            "type" : "string"
+          },
+          "reason" : {
+            "description" : "One short sentence naming what was seen.",
+            "type" : "string"
+          },
+          "width" : {
+            "description" : "In pixels.",
+            "type" : "integer"
+          },
+          "x" : {
+            "description" : "Left edge, in pixels of the image.",
+            "type" : "integer"
+          },
+          "y" : {
+            "description" : "Top edge, in pixels of the image.",
+            "type" : "integer"
+          }
+        },
+        "required" : [
+          "x",
+          "y",
+          "width",
+          "height",
+          "kind",
+          "confidence",
+          "reason"
+        ],
+        "type" : "object"
+      },
+      "type" : "array"
+    },
+    "comb" : {
+      "enum" : [
+        "brood",
+        "honey",
+        "pollen",
+        "empty",
+        "mixed",
+        "unclear"
+      ],
+      "type" : "string"
+    },
+    "view" : {
+      "enum" : [
+        "bees_on_comb",
+        "too_far",
+        "too_blurry",
+        "not_a_hive"
+      ],
+      "type" : "string"
+    }
+  },
+  "required" : [
+    "view",
+    "comb",
+    "candidates"
+  ],
+  "type" : "object"
+}

@@ -259,7 +259,8 @@ public enum OpenRouterRequests {
     // with the error in the body.
     if let error = envelope.error ?? envelope.choices?.first?.error {
       throw failure(
-        status: error.code?.value ?? 0, message: error.message ?? "no details", retryAfter: retryAfter)
+        status: error.code?.value ?? 0, message: error.message ?? "no details", retryAfter: retryAfter,
+        limitSource: error.metadata?.limitSource)
     }
     guard let choice = envelope.choices?.first else {
       throw ClaudeFailure.unreadable("the reply has no choices")
@@ -279,17 +280,35 @@ public enum OpenRouterRequests {
   }
 
   static func failure(status: Int, body: Data, retryAfter: String?) -> ClaudeFailure {
-    let message = (try? JSONDecoder().decode(Envelope.self, from: body))?.error?.message ?? "no details"
-    return failure(status: status, message: message, retryAfter: retryAfter)
+    let error = (try? JSONDecoder().decode(Envelope.self, from: body))?.error
+    return failure(
+      status: status, message: error?.message ?? "no details", retryAfter: retryAfter,
+      limitSource: error?.metadata?.limitSource)
   }
 
   /// OpenRouter's statuses: 401 is a bad key; 403 is a moderation or guardrail
   /// block, not a key problem, so it is reported with its message; 402 is no
-  /// credit left; 429 is a rate limit.
-  static func failure(status: Int, message: String, retryAfter: String?) -> ClaudeFailure {
+  /// credit left; 408 is a timeout; 429 is a rate limit. A key whose own
+  /// limit is used up can answer 402 or 403, and says which limit it was in
+  /// `error.metadata.limit_source`.
+  static func failure(
+    status: Int, message: String, retryAfter: String?, limitSource: String? = nil
+  ) -> ClaudeFailure {
+    let message = ClaudeRequests.capped(message)
+    switch limitSource {
+    case "openrouter_key_limit", "openrouter_credits":
+      return .http(status: 402, message: message)
+    case "openrouter_in_flight_budget":
+      // Too many requests at once for the credit left: waiting helps.
+      return .rateLimited(retryAfter: ClaudeRequests.retryAfterSeconds(retryAfter))
+    default:
+      break
+    }
     switch status {
     case 401:
       return .badKey
+    case 408, 504:
+      return .timedOut
     case 429:
       return .rateLimited(retryAfter: ClaudeRequests.retryAfterSeconds(retryAfter))
     default:
@@ -337,6 +356,17 @@ public enum OpenRouterRequests {
     struct ErrorDetail: Decodable {
       var code: Code?
       var message: String?
+      var metadata: Metadata?
+    }
+
+    /// Free-form on the wire, so nothing in it may fail the decoding.
+    struct Metadata: Decodable {
+      var limitSource: String?
+      enum Keys: String, CodingKey { case limit_source }
+      init(from decoder: Decoder) throws {
+        let container = try? decoder.container(keyedBy: Keys.self)
+        limitSource = try? container?.decode(String.self, forKey: .limit_source)
+      }
     }
 
     /// `error.code` is documented as a number; a string is tolerated.

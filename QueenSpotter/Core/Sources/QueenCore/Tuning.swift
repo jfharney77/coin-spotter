@@ -23,6 +23,10 @@ public enum Tuning {
   /// Minimum seconds between stream frames handed to SceneGate and DotFinder
   /// (so they run about twice a second).
   public static let analysisInterval: TimeInterval = 0.5
+  /// UNTUNED. The same when the phone itself reports it is running hot. It is
+  /// zipped inside a bee suit in the sun, and analysing frames is the one part
+  /// of its work that can be slowed without missing anything.
+  public static let hotAnalysisInterval: TimeInterval = 1
 
   // MARK: Scan cycle and limits
 
@@ -30,6 +34,16 @@ public enum Tuning {
   public static let gateOpenTime: TimeInterval = 0.7
   /// While the gate is closed, say why at most once in this many seconds.
   public static let coachingInterval: TimeInterval = 6
+  /// UNTUNED. After the same hint has been given this many times running, the
+  /// wearer has heard it; it is then repeated only every `coachingSlowInterval`.
+  public static let coachingRepeatsBeforeSlowing = 4
+  public static let coachingSlowInterval: TimeInterval = 15
+  /// UNTUNED. Once the gate is open its tests are this much easier to pass, so
+  /// a reading that hovers at a threshold does not flap it open and shut.
+  public static let gateSlack = 0.15
+  /// After two or more scans running for which the glasses sent no photo, the
+  /// wait before the next automatic one doubles each time, up to this.
+  public static let maxPhotoFailureWait: TimeInterval = 60
   /// Minimum seconds between the starts of two scans.
   public static let scanInterval: TimeInterval = 5
   /// Hard ceiling on scans in any rolling hour.
@@ -92,7 +106,8 @@ public enum Tuning {
   /// The dot is about this many times larger in the still photo than in the stream.
   public static let photoDotScale = 3.0
   /// Dot size range in the still photo (`dotDiameterRange` times `photoDotScale`).
-  public static let photoDotDiameterRange: ClosedRange<Double> = 9...36
+  public static let photoDotDiameterRange: ClosedRange<Double> =
+    dotDiameterRange.lowerBound * photoDotScale...dotDiameterRange.upperBound * photoDotScale
   /// The surround must be darker than the dot on at least this many of four sides.
   public static let dotDarkSides = 3
   /// A dot must be seen in this many consecutive analysed frames.
@@ -165,6 +180,47 @@ public enum Tuning {
   /// than sending one tile of grass.
   public static let tileMinCombFraction = 0.2
 
+  // MARK: Photo check
+
+  /// The photo is cut into this many rows and columns for the blur check.
+  public static let photoCheckGrid = 4
+  /// Side of the patch, at the middle of each cell, that sharpness is measured on.
+  public static let photoSharpnessPatchSide = 256
+  /// A photo is blurred when the median sharpness (variance of the Laplacian,
+  /// at the photo's own resolution) over its comb cells is under this.
+  /// Chosen from `eval/report/sharpness.md`: on the evaluation images it turns
+  /// away under 1 percent of clean photos and catches about 6 in 10 with a
+  /// 7 pixel motion blur and 8 in 10 with 11 pixels. Deliberately low, because
+  /// a threshold that is too high would call every photo blurred. UNTUNED for
+  /// real glasses photos, which none of those images are.
+  public static let photoMinSharpness = 150.0
+  /// The blur verdict needs at least this many comb cells to stand on.
+  public static let photoCheckMinCombCells = 3
+  /// After a blurred photo the next one may be taken this soon, without the
+  /// usual `scanInterval` wait: nothing was sent, so nothing was spent.
+  public static let retakeInterval: TimeInterval = 2
+
+  // MARK: Budget
+
+  /// Spending limits a new install starts with, in dollars. Guesses.
+  public static let defaultSessionBudget = 3.0
+  public static let defaultMonthBudget = 20.0
+  /// "Eighty percent of the budget used" is said at this share of a limit.
+  public static let budgetWarnFraction = 0.8
+  /// Past the limit a paint dot is still confirmed, at under a cent a time,
+  /// until this share of it; then nothing more is sent.
+  public static let budgetStopFraction = 1.2
+  /// After this many scans in a row that end "no queen seen" without the
+  /// frame being turned, automatic capture waits for a new frame.
+  public static let maxEmptyScansPerScene = 3
+  /// For the estimate of a search's cost: text tokens sent with each image,
+  /// and tokens in each answer.
+  public static let estimateTextTokens = 1200
+  public static let estimateOutputTokens = 400
+  /// "Getting the photo" is said when the photo takes longer than this to
+  /// arrive, so a slow transfer is not mistaken for slow thinking.
+  public static let slowPhotoTime: TimeInterval = 3
+
   // MARK: Claude requests
 
   /// Path of the Messages endpoint.
@@ -194,6 +250,21 @@ public enum Tuning {
   /// UNTUNED. The same for the dot confirmation, which is one small crop and
   /// is meant to be the fast answer.
   public static let dotRequestTimeout: TimeInterval = 30
+  /// UNTUNED. An answer of "busy" (429, 529 or another server error) is asked
+  /// again at most this many times. Such an answer is not billed.
+  public static let maxBusyRetries = 2
+  /// UNTUNED. Seconds before the first of those retries, when the reply does
+  /// not say how long to wait; doubled for the second.
+  public static let busyRetryPause: TimeInterval = 1.5
+  /// UNTUNED. A reply that asks for a longer wait than this is not waited out:
+  /// the wearer is standing with a frame in their hands.
+  public static let maxBusyWait: TimeInterval = 8
+  /// Longest error message kept on a scan's record.
+  public static let maxErrorMessageLength = 300
+  /// Seconds a test of the API key may take.
+  public static let keyCheckTimeout: TimeInterval = 15
+  /// Anthropic's models endpoint, which answers for free: used to test a key.
+  public static let modelsURL = "https://api.anthropic.com/v1/models"
   /// US dollars per million input tokens, by model.
   public static let inputDollarsPerMillion: [ClaudeModel: Double] = [
     .opus: 4, .sonnet: 2, .haiku: 0.10,
@@ -215,6 +286,18 @@ public enum Tuning {
   /// (about 30 x 85 pixels), so two tiles that disagree by 20 pixels sideways
   /// share little of the union while plainly boxing the same bee.
   public static let mergeMinOverlap = 0.2
+  /// UNTUNED. Two boxes in the same tile are one bee boxed twice when they
+  /// share at least this much of their union. High, because the model saw both
+  /// in one image: only a near copy is taken for a slip.
+  public static let duplicateMinIoU = 0.6
+
+  // MARK: The phone
+
+  /// UNTUNED. The wearer is warned at Start when less than this is free: about
+  /// 100 scans at 3 MB a photo, with room for the rest of the phone to work.
+  public static let minFreeBytes = 500_000_000
+  /// The wearer is warned once when the phone's battery is at or under this.
+  public static let phoneBatteryLow = 0.1
   /// Most merged candidates sent to pass 2 in one scan.
   public static let maxVerifyCandidates = 4
   /// Candidates must be above this confidence to reach pass 2.

@@ -2,7 +2,7 @@
 
 An iPhone app that looks through Meta glasses at a frame of bees and tells the wearer, through the glasses' speakers, where the queen probably is: "Queen, likely. Upper right, near the edge."
 
-Status: spec only, nothing built. Written 2026-12-04. It lives in `QueenSpotter/`, beside `CoinSpotter/`, in the same repository, and leaves CoinSpotter untouched.
+Status: written 2026-12-04, before any code. The app, the Core package and the evaluation harness have since been built; the device measurements (phase 0) and the paid evaluation have not been done. What has changed since is in `improvements/`. It lives in `QueenSpotter/`, beside `CoinSpotter/`, in the same repository, and leaves CoinSpotter untouched.
 
 The build plan in the second half is written to be run by many agents at once, with most of the effort going into an evaluation loop, because the hard part of this app is whether the queen can be recognised at all from this camera. The app code is the easy part.
 
@@ -75,7 +75,9 @@ One scan is one photo and its analysis. A session is many scans, one for each ti
 | Queen, likely | Pass 2 says queen with high confidence, or two scans agree | "Queen, likely. Centre, slightly right." |
 | Possible queen | One medium-confidence candidate | "Possible queen, upper right. Move closer and hold still." Triggers an automatic rescan. |
 | Not on this side | Good photo, no candidate | "No queen seen on this side." Never "there is no queen". |
-| Can't tell | Photo blurred, too far, bees too clustered | The reason, and what to change. |
+| Can't tell | Photo blurred, too far, bees too clustered, or a suspicious bee whose second look never happened | The reason, and what to change. |
+
+A marked queen's sentence adds the mark's colour when the setting is "any colour", and says so when it is not the expected one. A possible queen names a second place if there is one. An answer resting on an earlier photo says that. "Short answers" in Settings leaves out everything but the verdict and the place. Two rising notes come before "Marked queen" and "Queen, likely".
 
 Position is spoken on a 3 x 3 grid of the photo ("upper left" to "lower right"), plus "near the edge" when within 10 percent of a border. When the frame's wooden bars are visible the grid is taken relative to the frame instead of the photo; that is a refinement, not required for version 1.
 
@@ -135,13 +137,14 @@ A pure function from the scan history of the current frame side to a verdict.
 
 - Pass 2 "queen, high": Queen, likely.
 - Pass 2 "queen, medium", or pass 1 "high" with pass 2 "cannot tell": Possible queen, and rescan.
+- A candidate above "low" that got no second look (the request failed, or there were more than four) has not been ruled out: can't tell, with the reason, never "no queen seen".
 - Two scans within 20 seconds with candidates in the same grid cell or adjacent cells: promote one level. She walks, so exact position is not required.
 - Dot confirmed: Marked queen, regardless of the rest.
 - More than one "queen" in a scan: keep the highest confidence and say "possible" at most. A hive has one queen; two means at least one is wrong.
 
 ### Limits and cost
 
-At most one scan every 5 seconds and 120 an hour, in `Tuning`. Estimated cost of a full search on Opus 5.5 is about 12 to 15 cents (6 tiles in, pass 2 crops, modest output); a dot confirmation is under 1 cent. The Settings screen shows the session's running total from the `usage` field of each reply. Phase 2 reports the real figure per model.
+At most one scan every 5 seconds and 120 an hour, in `Tuning`. Automatic scans are held while the key is rejected or the account is empty, come less often while the glasses send no photos, and pause after the same empty answer three times. Estimated cost of a full search on Opus 5.5 is about 12 to 15 cents (6 tiles in, pass 2 crops, modest output); a dot confirmation is under 1 cent. The Settings screen shows the session's running total from the `usage` field of each reply. Phase 2 reports the real figure per model.
 
 ## Screens
 
@@ -156,6 +159,7 @@ The phone is in a pocket inside a bee suit for the whole inspection, so the scre
 Gloves and propolis rule out touching the phone.
 
 - Version 1: automatic capture when the gate opens. Nothing to press. The glasses' own tap-to-pause still works because the SDK provides it.
+- Siri and Shortcuts (`ScanIntents.swift`): scan now, repeat the last answer, where was the queen. The app must be open and streaming for a scan. Not tried on a phone yet.
 - Phase 4: the capture button through `MWDATInputs` forces a scan; "scan" and "again" through `MWDATSpeech`.
 
 ## Things that can sink it
@@ -165,7 +169,7 @@ Gloves and propolis rule out touching the phone.
 | Too few pixels on an unmarked queen, even in the photo | Phase 2 measures recall against simulated glasses resolution before the app is built further. If recall is poor, version 1 ships as a marked-queen finder with an honest "possible queen" mode, and the on-device detector (below) becomes the next project. |
 | The veil. Mesh a few centimetres in front of the lens lowers contrast and may confuse autofocus | Phase 0 device test with the veil on. The evaluation adds a synthetic mesh overlay as one condition. |
 | Photo capture stops the stream, or takes several seconds to transfer | Phase 0 measures it. The scan cycle already tolerates a gap: the gate only needs the stream before capture. Fall back to `Stream.capturePhoto`, then to the sharpest of the last few stream frames (dot detection only). |
-| No mobile signal at the apiary | Scans queue for up to 60 seconds and say "No signal". Dot detection keeps working and announces "Possible marked queen" unconfirmed. |
+| No mobile signal at the apiary | Scans queue for up to 60 seconds and say "No signal"; the photo is then kept, to be searched from History later. Dot detection keeps working and announces "Possible marked queen" unconfirmed. |
 | Glare, smoke, hard shadow from direct sun | Coaching ("Too bright, tilt the frame"). Evaluation conditions include glare. |
 | False confidence | Wording never goes beyond "likely" for an unmarked queen. "Not on this side" is never stated as absence. |
 | Battery and heat: streaming plus photos on a hot day | Stream at 7 fps as CoinSpotter does. Stop streaming after 3 minutes with the gate closed and say so. Handle `thermalHot` and `batteryLow` with a spoken message. |
@@ -199,6 +203,7 @@ QueenSpotter/
     PixelBridge.swift         CVPixelBuffer and JPEG to PixelImage, crops to JPEG
     ClaudeClient.swift        URLSession transport around ClaudeRequests
     ScanPipeline.swift        actor wiring gate, capture, Claude, evidence
+    ScanIntents.swift         Siri and Shortcuts
     Announcer.swift           speech, tick and progress sounds
     Views/
   eval/                       Python, runs on this machine

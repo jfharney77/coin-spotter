@@ -44,10 +44,22 @@ public enum Evidence {
     // because she walks, and for the same reason a sighting is only used for
     // `Tuning.markMemoryTime`: after that the place it names is stale, and the
     // caller may not have noticed that the frame was turned.
-    for scan in history.reversed() {
+    for (age, scan) in history.reversed().enumerated() {
       guard gap(from: scan, to: current) <= Tuning.markMemoryTime else { continue }
       if let marked = confirmedMark(in: scan) {
-        return Assessment(verdict: .markedQueen(marked.position), candidate: marked.candidate)
+        var assessment = Assessment(verdict: .markedQueen(marked.position), candidate: marked.candidate)
+        if age > 0 { assessment.earlierSighting = true }
+        // A colour the wearer did not expect may be another queen: last
+        // year's was replaced, or this is not the hive they think it is.
+        if let expected = scan.expectedMark, let seen = marked.colour {
+          if expected == .any {
+            assessment.markColour = seen
+          } else if expected != seen {
+            assessment.markColour = seen
+            assessment.expectedColour = expected
+          }
+        }
+        return assessment
       }
     }
 
@@ -65,11 +77,13 @@ public enum Evidence {
       case .likely:
         return Assessment(verdict: .queenLikely(finding.position), candidate: finding.candidate)
       case .possible:
-        return Assessment(
+        var assessment = Assessment(
           verdict: .possibleQueen(finding.position, marked: finding.marked),
           honeyFrameHint: current.comb.suggestsHoneyFrame,
           rescan: mayRescan(history),
           candidate: finding.candidate)
+        assessment.alsoAt = finding.other
+        return assessment
       case .weak:
         break  // Not enough to speak of; falls through to the reasons below.
       }
@@ -77,7 +91,15 @@ public enum Evidence {
 
     // Rule 4. No claim worth speaking.
     let verdict = quietVerdict(current: current, earlier: earlier)
-    return Assessment(
+    // A photo the phone itself found blurred cost nothing, and a steadier one
+    // is the whole remedy, so it is retaken like a "possible queen" is.
+    if photoWasBlurred(current) {
+      return Assessment(verdict: verdict, rescan: mayRescan(history))
+    }
+    // The glasses sent no photo: ask again without waiting for a new frame.
+    let again = verdict.wantsRescan || verdict == .cantTell(.noPhoto)
+    let partly = current.softTilesDropped > 0 || current.unclearTiles > 0
+    var assessment = Assessment(
       verdict: verdict,
       // The spec adds the hint whenever pass 1 calls the comb honey or empty.
       // It is given with every verdict short of "likely" (here, and with
@@ -86,7 +108,16 @@ public enum Evidence {
       // likely" and "Marked queen": "she is more likely on brood" straight
       // after "here she is" would only contradict the answer.
       honeyFrameHint: verdict.level <= 1 && current.comb.suggestsHoneyFrame,
-      rescan: verdict.wantsRescan && mayRescan(history))
+      rescan: again && mayRescan(history),
+      sharpPartOnly: verdict == .notOnThisSide && partly ? true : nil)
+    // `quietVerdict` only says "possible" on the strength of an earlier photo.
+    if verdict.wantsRescan { assessment.earlierSighting = true }
+    return assessment
+  }
+
+  /// The phone's own check turned the photo away as blurred, before any request.
+  public static func photoWasBlurred(_ scan: ScanResult) -> Bool {
+    scan.photoCheck?.quality == .blurred
   }
 
   /// The verdict alone. See `assess`.
@@ -196,13 +227,17 @@ public enum Evidence {
     var candidate: ScanCandidate?
     /// The scan held more than one queen claim.
     var oneOfSeveral: Bool
+    /// Where the next best claim is, when that is another cell.
+    var other: GridPosition?
   }
 
   /// A confirmed paint mark in this scan: the dot DotFinder saw, when Claude
   /// confirmed it, otherwise a pass 2 candidate Claude saw a mark on.
-  static func confirmedMark(in scan: ScanResult) -> (position: GridPosition, candidate: ScanCandidate?)? {
+  static func confirmedMark(
+    in scan: ScanResult
+  ) -> (position: GridPosition, candidate: ScanCandidate?, colour: MarkColour?)? {
     if let dot = scan.dot, let result = dot.result, markReading(result) == .confirmed {
-      return (dot.position, nil)
+      return (dot.position, nil, result.markColour)
     }
     let marked = scan.candidates.filter { candidate in
       candidate.verify.map { markReading($0) == .confirmed } ?? false
@@ -210,7 +245,7 @@ public enum Evidence {
     guard let best = firstBest(marked, by: { ($0.verify?.confidence.rank ?? 0, $0.confidence.rank, 0) }) else {
       return nil
     }
-    return (best.position, best)
+    return (best.position, best, best.verify?.markColour)
   }
 
   /// The scan's best queen claim, or nil when it has none.
@@ -236,6 +271,9 @@ public enum Evidence {
         position: candidate.position,
         strength: several ? min(strength, .possible) : strength,
         marked: marked, candidate: candidate, oneOfSeveral: several)
+      let rest = claims.filter { $0.1 >= .possible && !sameCell($0.0.position, candidate.position) }
+      best?.other = firstBest(
+        rest, by: { ($0.1.rawValue, $0.0.verify?.confidence.rank ?? -1, $0.0.confidence.rank) })?.0.position
     }
 
     // A dot the phone saw that Claude has not confirmed: either Claude was not
@@ -252,9 +290,10 @@ public enum Evidence {
     // otherwise be announced as a possible marked queen, scan after scan.
     if let dot = scan.dot, dot.result.map({ markReading($0) == .unsure }) ?? unansweredDotStands(in: scan) {
       if best.map({ $0.strength <= .possible }) ?? true {
+        let passedOver = best.flatMap { $0.strength >= .possible && !sameCell($0.position, dot.position) ? $0.position : nil }
         best = Finding(
           position: dot.position, strength: .possible, marked: true,
-          candidate: nil, oneOfSeveral: best?.oneOfSeveral ?? false)
+          candidate: nil, oneOfSeveral: best?.oneOfSeveral ?? false, other: passedOver)
       }
     }
     return best
@@ -305,6 +344,18 @@ public enum Evidence {
       return .cantTell(reason(for: failure))
     }
 
+    // The phone turned the photo away before sending anything.
+    switch current.photoCheck?.quality {
+    case .blurred: return .cantTell(.blurry)
+    case .tooDark: return .cantTell(.tooDark)
+    case .tooBright: return .cantTell(.tooBright)
+    case .notComb: return .cantTell(.notAHive)
+    case .good, nil: break
+    }
+
+    // The spending limit stopped the search, so the photo was not searched.
+    if current.skippedForBudget { return .cantTell(.budgetReached) }
+
     // No photo arrived and a stream frame stood in for it. It was looked at
     // for a paint dot and nothing else, so the honest reason is the missing
     // photo, not the distance.
@@ -317,6 +368,15 @@ public enum Evidence {
     case .notAHive: return .cantTell(.notAHive)
     case .beesOnComb: break
     }
+
+    // Pass 1 pointed at a bee that might be her and the second look at it
+    // never happened: the request failed, or there were more such bees than
+    // are checked. She has not been ruled out, so "no queen seen" would claim
+    // more than is known.
+    let unchecked = current.candidates.contains {
+      $0.kind != .drone && $0.confidence > Tuning.verifyAboveConfidence && $0.verify == nil
+    }
+    if unchecked { return .cantTell(current.verifyFailure.map(reason(for:)) ?? .tooClustered) }
 
     // A good photo, and Claude pointed at a bee it then could not classify
     // (or would only call a queen with low confidence). That is not a clean
@@ -342,17 +402,26 @@ public enum Evidence {
   }
 
   /// Why a failed request means the app cannot tell.
-  static func reason(for failure: ClaudeFailure) -> CantTellReason {
+  public static func reason(for failure: ClaudeFailure) -> CantTellReason {
     switch failure {
     case .noConnection: return .noSignal
     case .badKey: return .badKey
     // The API's own limit, not the app's hourly one, so it has its own words.
     case .rateLimited: return .apiBusy
-    case .http, .refused, .truncated, .unreadable, .timedOut: return .requestFailed
+    case .timedOut: return .tooSlow
+    case .http(let status, _) where status == 402: return .noCredit
+    // The provider's own trouble: nothing is wrong with the photo or the app.
+    case .http(let status, _) where status >= 500: return .apiBusy
+    case .http, .refused, .truncated, .unreadable: return .requestFailed
     }
   }
 
   // MARK: - Helpers
+
+  /// The same cell of the grid, edge or no edge: the same words when spoken.
+  static func sameCell(_ a: GridPosition, _ b: GridPosition) -> Bool {
+    a.row == b.row && a.column == b.column
+  }
 
   /// The element with the largest key; the earliest one wins ties, so the
   /// result does not depend on anything but the order the scan lists them in.

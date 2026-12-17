@@ -222,6 +222,17 @@ public enum Prompts {
     ]
   }
 
+  /// Eight hex digits that change when any prompt does, kept on every scan
+  /// so a result can be traced to the wording that gave it. FNV-1a over the
+  /// mirrored files; `run_eval.py` computes the same from `eval/prompts`.
+  public static let version: String = {
+    var hash: UInt32 = 2_166_136_261
+    for entry in mirror {
+      for byte in entry.text.utf8 { hash = (hash ^ UInt32(byte)) &* 16_777_619 }
+    }
+    return String(format: "%08x", hash)
+  }()
+
   /// Labels put before each image when a request carries more than one, so
   /// the prompt can refer to them by name.
   public static func imageLabel(_ number: Int) -> String { "Image \(number):" }

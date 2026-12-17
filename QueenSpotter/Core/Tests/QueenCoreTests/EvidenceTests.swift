@@ -72,9 +72,10 @@ final class EvidenceTests: XCTestCase {
       ("pass 1 medium, pass 2 cannot tell", .queen, .medium, verify(.cannotTell, .medium), .cantTell(.tooClustered)),
       ("pass 1 unsure, pass 2 cannot tell", .unsure, .medium, verify(.cannotTell, .medium), .cantTell(.tooClustered)),
       ("pass 1 medium, no pass 2", .queen, .medium, nil, .cantTell(.tooClustered)),
+      // Nobody took the second look this bee was due, so she is not ruled out.
+      ("pass 1 unsure high, no pass 2", .unsure, .high, nil, .cantTell(.tooClustered)),
       // Not claims at all.
       ("pass 1 low, no pass 2", .queen, .low, nil, .notOnThisSide),
-      ("pass 1 unsure high, no pass 2", .unsure, .high, nil, .notOnThisSide),
       ("pass 1 drone high, no pass 2", .drone, .high, nil, .notOnThisSide),
       ("pass 1 drone, pass 2 cannot tell", .drone, .high, verify(.cannotTell, .high), .notOnThisSide),
     ]
@@ -364,7 +365,8 @@ final class EvidenceTests: XCTestCase {
       (.refused, .cantTell(.requestFailed)),
       (.http(status: 400, message: "bad request"), .cantTell(.requestFailed)),
       (.rateLimited(retryAfter: 20), .cantTell(.apiBusy)),
-      (.timedOut, .cantTell(.requestFailed)),
+      (.timedOut, .cantTell(.tooSlow)),
+      (.http(status: 402, message: "no credit"), .cantTell(.noCredit)),
       (.unreadable("not JSON"), .cantTell(.requestFailed)),
       (.truncated, .cantTell(.requestFailed)),
     ]
@@ -495,8 +497,10 @@ final class EvidenceTests: XCTestCase {
       // The API's limit, which is not the app's own hourly one.
       (.rateLimited(retryAfter: 30), .apiBusy),
       (.rateLimited(retryAfter: nil), .apiBusy),
-      (.timedOut, .requestFailed),
-      (.http(status: 500, message: "server error"), .requestFailed),
+      (.timedOut, .tooSlow),
+      (.http(status: 402, message: "no credit"), .noCredit),
+      (.http(status: 0, message: "TLS"), .requestFailed),
+      (.http(status: 500, message: "server error"), .apiBusy),
       (.refused, .requestFailed),
       (.truncated, .requestFailed),
       (.unreadable("not JSON"), .requestFailed),

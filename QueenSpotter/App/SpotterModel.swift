@@ -24,6 +24,22 @@ enum PhotoPathChoice: String, CaseIterable, Identifiable {
   }
 }
 
+/// How fast the app speaks.
+enum SpeechSpeed: String, CaseIterable, Identifiable {
+  case slow, normal, fast
+
+  var id: String { rawValue }
+  var label: String { rawValue.capitalized }
+  /// In `AVSpeechUtterance`'s units, where 0.5 is the system's normal speed.
+  var rate: Float {
+    switch self {
+    case .slow: return 0.42
+    case .normal: return AVSpeechUtteranceDefaultSpeechRate
+    case .fast: return 0.56
+    }
+  }
+}
+
 /// Lets one stream frame at a time into the pipeline and enforces the analysis
 /// interval, so a slow frame is dropped instead of queued.
 final class FrameGate: @unchecked Sendable {
@@ -35,7 +51,14 @@ final class FrameGate: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     let now = Date()
-    guard !busy, now.timeIntervalSince(lastEntry) >= Tuning.analysisInterval else { return false }
+    guard !busy else { return false }
+    // A hot phone does this work half as often, before iOS slows everything.
+    // Low Power Mode asks for the same.
+    let phone = ProcessInfo.processInfo
+    let spare = phone.thermalState == .serious || phone.thermalState == .critical || phone.isLowPowerModeEnabled
+    let interval =
+      spare ? Tuning.hotAnalysisInterval : Tuning.analysisInterval
+    guard now.timeIntervalSince(lastEntry) >= interval else { return false }
     busy = true
     lastEntry = now
     return true
@@ -75,30 +98,78 @@ final class SpotterModel {
   var isScanning = false
   /// Every scan of the session, newest first.
   var history: [ScanRecord] = []
+  /// Scans saved before the app was opened this time, newest first.
+  var earlier: [ScanRecord] = []
+  /// Saved scans whose record could not be read.
+  var unreadableScans = 0
+  /// What the saved scans take up on the phone.
+  var savedBytes = 0
+  /// When the running scan began, for the seconds shown beside it.
+  var scanStartedAt: Date?
+  /// Photos on the phone with no record beside them.
+  var strayPhotos: [URL] = []
+  /// How often the gate was open this session, and what held it up most.
+  var gateSummary: String?
+  /// Where sound goes now, by name.
+  var audioOutput = Announcer.outputName
   var framesAnalyzed = 0
   var claudeRequests = 0
   /// Dollars spent on Claude this session.
   var sessionCost = 0.0
+  /// Dollars spent this calendar month, across sessions, from the ledger file.
+  var monthCost = 0.0
+  /// Dollars per day, newest first.
+  var dayCosts: [DayCost] = []
+  /// Dollars per calendar month, newest first.
+  var monthCosts: [DayCost] = []
+  /// This month's dollars for each provider and model, most first.
+  var modelCosts: [ModelCost] = []
+  /// What the month comes to at this rate, and when its count starts again.
+  var projectedMonth: Double?
+  var nextMonth: Date?
+  /// This session's dollars for each kind of request.
+  var passCosts: [ScanPass: Double] = [:]
+  /// What one full search is expected to cost, and how many more fit the limits.
+  var searchCost = 0.0
+  var searchesLeft: Int?
+
+  struct DayCost: Identifiable {
+    var day: Date
+    var dollars: Double
+    var id: Date { day }
+  }
+
+  struct ModelCost: Identifiable {
+    var name: String
+    var dollars: Double
+    var id: String { name }
+  }
 
   // MARK: Settings
 
   /// Which service photos are sent to.
   var provider: LLMProvider {
-    didSet { UserDefaults.standard.set(provider.rawValue, forKey: "llmProvider"); applySettings() }
+    didSet { UserDefaults.standard.set(provider.rawValue, forKey: "llmProvider"); keyCheck = nil; applySettings() }
   }
   /// The Anthropic API key.
-  var apiKey: String { didSet { KeyStore.save(apiKey); applySettings() } }
-  var openRouterKey: String {
-    didSet { KeyStore.save(openRouterKey, account: KeyStore.openRouterAccount); applySettings() }
-  }
+  var apiKey: String { didSet { keyTyped() } }
+  var openRouterKey: String { didSet { keyTyped() } }
+  /// What the last test of the key found.
+  var keyCheck: KeyCheck?
+  var checkingKey = false
   /// The OpenRouter model id, such as "anthropic/claude-opus-5.5".
   var openRouterModel: String {
-    didSet { UserDefaults.standard.set(openRouterModel, forKey: "openRouterModel"); applySettings() }
+    didSet { UserDefaults.standard.set(openRouterModel, forKey: "openRouterModel"); keyCheck = nil; applySettings() }
   }
   /// The key for the chosen provider.
-  var activeKey: String { provider == .openRouter ? openRouterKey : apiKey }
+  var activeKey: String { KeyText.clean(provider == .openRouter ? openRouterKey : apiKey) }
+  /// What looks wrong with the key or the model before anything is sent.
+  var keyProblem: String? {
+    KeyText.problem(with: activeKey, for: provider)
+      ?? (provider == .openRouter ? KeyText.problem(withModel: openRouterModel) : nil)
+  }
   var claudeModel: ClaudeModel {
-    didSet { UserDefaults.standard.set(claudeModel.rawValue, forKey: "claudeModel"); applySettings() }
+    didSet { UserDefaults.standard.set(claudeModel.rawValue, forKey: "claudeModel"); keyCheck = nil; applySettings() }
   }
   var queenMarked: Bool {
     didSet { UserDefaults.standard.set(queenMarked, forKey: "queenMarked"); applySettings() }
@@ -111,6 +182,45 @@ final class SpotterModel {
   }
   var photoPath: PhotoPathChoice {
     didSet { UserDefaults.standard.set(photoPath.rawValue, forKey: "photoPath") }
+  }
+  /// Judge each photo on the phone and retake a blurred one before sending it.
+  var checkPhotoQuality: Bool {
+    didSet { UserDefaults.standard.set(checkPhotoQuality, forKey: "checkPhotoQuality"); applySettings() }
+  }
+  /// Say why no photo is being taken ("Move closer").
+  var speakHints: Bool { didSet { UserDefaults.standard.set(speakHints, forKey: "speakHints") } }
+  /// Play the soft sound while a search is running.
+  var workingSound: Bool { didSet { UserDefaults.standard.set(workingSound, forKey: "workingSound") } }
+  /// Verdicts in as few words as say them.
+  var briefSpeech: Bool { didSet { UserDefaults.standard.set(briefSpeech, forKey: "briefSpeech"); applySettings() } }
+  /// The hive being inspected, kept on each scan.
+  var hive: String { didSet { UserDefaults.standard.set(hive, forKey: "hive"); applySettings() } }
+  var speechSpeed: SpeechSpeed {
+    didSet {
+      UserDefaults.standard.set(speechSpeed.rawValue, forKey: "speechSpeed")
+      announcer.rate = speechSpeed.rate
+    }
+  }
+  /// How long saved scans are kept. Acted on when the app next opens and not
+  /// at once, so a slip of the finger in Settings can be put right.
+  var retention: ScanRetention {
+    didSet { UserDefaults.standard.set(retention.rawValue, forKey: "scanRetention") }
+  }
+  /// Spending limits in dollars; zero means no limit.
+  var sessionBudget: Double {
+    didSet { UserDefaults.standard.set(sessionBudget, forKey: "sessionBudget"); applySettings() }
+  }
+  var monthBudget: Double {
+    didSet { UserDefaults.standard.set(monthBudget, forKey: "monthBudget"); applySettings() }
+  }
+
+  /// "Full search: median 10.4 s (target 12)." for this session's scans.
+  var timingLines: [String] {
+    let seconds = ScanRecord.verdictSeconds(history)
+    return [
+      Timings.line("Full search", seconds: seconds.fullSearch, target: Tuning.fullSearchTarget),
+      Timings.line("Marked queen", seconds: seconds.marked, target: Tuning.fastAnswerTarget),
+    ].compactMap { $0 }
   }
   var testModeOn = false
 
@@ -126,8 +236,14 @@ final class SpotterModel {
     case .idle, .stopped: return false
     }
   }
-  var needsApiKey: Bool { activeKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+  var needsApiKey: Bool { activeKey.isEmpty }
+  /// Every scan on the phone, newest first.
+  var allScans: [ScanRecord] { history + earlier }
   var lastRecord: ScanRecord? { history.first }
+  var isStreaming: Bool { streamState == .streaming }
+
+  /// The app's one model, for Siri and Shortcuts, which start outside any view.
+  static weak var current: SpotterModel?
 
   @ObservationIgnored private let wearables: WearablesInterface
   @ObservationIgnored private let deviceSelector: AutoDeviceSelector
@@ -139,6 +255,8 @@ final class SpotterModel {
   @ObservationIgnored private let frameGate = FrameGate()
   @ObservationIgnored private let announcer = Announcer()
   @ObservationIgnored private var pipeline: ScanPipeline!
+  /// Every reply's cost, kept in a file so the month's total outlives the app.
+  @ObservationIgnored private let ledger = SpendLedger(file: SpendLedger.defaultFile)
 
   // Photo capture state.
   @ObservationIgnored private var photoState: PhotoState = .stopped
@@ -162,6 +280,21 @@ final class SpotterModel {
   /// The last message sent to the pipeline about the stream. Each waits for
   /// the one before, so "started" and "stopped" reach it in the order they happened.
   @ObservationIgnored private var pipelineOrder: Task<Void, Never>?
+  /// The last change to the scans folder. Each waits for the one before, so a
+  /// mark cannot be written after the scan it belongs to was deleted.
+  @ObservationIgnored private var diskOrder: Task<Void, Never>?
+  /// Writes the keys to the Keychain once typing pauses.
+  @ObservationIgnored private var keySave: Task<Void, Never>?
+  /// Every gate reading of the session, for setting the thresholds. Not
+  /// observed: it changes twice a second and only its summary is on screen.
+  @ObservationIgnored private var gateStats = GateStats()
+  /// When Start was pressed; nil when nothing is running.
+  @ObservationIgnored private var sessionStartedAt: Date?
+  @ObservationIgnored private var warnedPhoneBattery = false
+  /// The wearer has heard that this session is watching.
+  @ObservationIgnored private var saidWatching = false
+  /// The session reported an error nobody has been told about aloud.
+  @ObservationIgnored private var sessionProblem = false
 
   private struct PendingPhoto {
     let id: Int
@@ -209,17 +342,40 @@ final class SpotterModel {
     self.automaticCapture = defaults.object(forKey: "automaticCapture") as? Bool ?? true
     self.photoPath =
       defaults.string(forKey: "photoPath").flatMap(PhotoPathChoice.init(rawValue:)) ?? .automatic
+    self.checkPhotoQuality = defaults.object(forKey: "checkPhotoQuality") as? Bool ?? true
+    self.speakHints = defaults.object(forKey: "speakHints") as? Bool ?? true
+    self.workingSound = defaults.object(forKey: "workingSound") as? Bool ?? true
+    self.briefSpeech = defaults.object(forKey: "briefSpeech") as? Bool ?? false
+    self.hive = defaults.string(forKey: "hive") ?? ""
+    self.speechSpeed = defaults.string(forKey: "speechSpeed").flatMap(SpeechSpeed.init(rawValue:)) ?? .normal
+    self.retention = ScanRetention(rawValue: defaults.integer(forKey: "scanRetention")) ?? .forever
+    self.sessionBudget = defaults.object(forKey: "sessionBudget") as? Double ?? Tuning.defaultSessionBudget
+    self.monthBudget = defaults.object(forKey: "monthBudget") as? Double ?? Tuning.defaultMonthBudget
 
     let codec = ImageCodec(
       decode: { PixelBridge.pixelImage(fromEncoded: $0) },
       jpeg: { image, crop, outputSize in PixelBridge.jpeg(from: image, crop: crop, outputSize: outputSize) })
     self.pipeline = ScanPipeline(
       codec: codec,
+      ledger: ledger,
       capture: { [weak self] in await self?.capturePhoto() },
       emit: { [weak self] event in
         Task { @MainActor in self?.handle(event) }
       })
+    announcer.rate = speechSpeed.rate
+    announcer.onOutputChange = { [weak self] name in self?.audioOutput = name }
     applySettings()
+    refreshSpending()
+    loadEarlierScans()
+    SpotterModel.current = self
+
+    // The phone is what the whole inspection runs on, and nobody is looking at it.
+    UIDevice.current.isBatteryMonitoringEnabled = true
+    _ = NotificationCenter.default.addObserver(
+      forName: UIDevice.batteryLevelDidChangeNotification, object: nil, queue: .main
+    ) { [weak self] _ in
+      Task { @MainActor in self?.phoneBatteryChanged() }
+    }
 
     Task { [weak self] in
       for await state in wearables.registrationStateStream() {
@@ -269,6 +425,16 @@ final class SpotterModel {
     streamPhotoFailures = 0
     unsettledUntil = [:]
     warnedBatteryLow = false
+    saidWatching = false
+    sessionProblem = false
+    warnedPhoneBattery = false
+    sessionStartedAt = Date()
+    gateStats = GateStats()
+    gateSummary = nil
+    tellPipeline { await $0.sessionStarted() }
+    if needsApiKey { announcer.say(Phrases.status(.noKey)) }
+    phoneBatteryChanged()
+    warnIfStorageIsLow()
     do {
       let session = try wearables.createSession(deviceSelector: deviceSelector)
       deviceSession = session
@@ -285,6 +451,7 @@ final class SpotterModel {
     } catch {
       report(error)
       sessionState = .idle
+      sessionStartedAt = nil
       endSession()
     }
   }
@@ -311,6 +478,11 @@ final class SpotterModel {
       // `.started` builds a new one.
       if camera != nil, streamState == .stopped, !capturingPhoto { endStream() }
     case .stopped:
+      if sessionProblem { announcer.sayNow(Phrases.status(.stoppedByProblem)) }
+      if let start = sessionStartedAt, let summary = ScanRecord.spokenSummary(history.filter({ $0.date >= start })) {
+        announcer.say(summary)
+      }
+      sessionStartedAt = nil
       endSession()
     default:
       break
@@ -324,16 +496,39 @@ final class SpotterModel {
     case .batteryCritical:
       announcer.sayNow(Phrases.status(.batteryLow))
     default:
-      break
+      // The alert is on a phone nobody is looking at. If this ends the
+      // session, that is said too.
+      sessionProblem = true
     }
     reportText(error.localizedDescription)
+  }
+
+  /// A full phone loses the photos of an inspection that cannot be repeated.
+  private func warnIfStorageIsLow() {
+    let home = URL(fileURLWithPath: NSHomeDirectory())
+    let values = try? home.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+    guard let free = values?.volumeAvailableCapacityForImportantUsage, free < Int64(Tuning.minFreeBytes) else { return }
+    announcer.say(Phrases.status(.storageLow))
+  }
+
+  private func phoneBatteryChanged() {
+    let device = UIDevice.current
+    // The level is -1 when it is not known.
+    guard sessionStartedAt != nil, !warnedPhoneBattery, device.batteryState == .unplugged,
+      device.batteryLevel >= 0, Double(device.batteryLevel) <= Tuning.phoneBatteryLow + 0.001
+    else { return }
+    warnedPhoneBattery = true
+    announcer.say(Phrases.status(.phoneBatteryLow))
   }
 
   private func endSession() {
     endStream()
     sessionTokens.clear()
     deviceSession = nil
-    activity = "Not running"
+    sessionProblem = false
+    activity =
+      history.isEmpty
+      ? "Not running" : "Stopped. \(Phrases.sessionSummary(scans: history.count, dollars: sessionCost))"
   }
 
   // MARK: Camera
@@ -444,6 +639,12 @@ final class SpotterModel {
     switch state {
     case .streaming:
       activity = "Watching"
+      // Once a session: the wearer has put the phone away and has no other
+      // way to know that the camera came on.
+      if !saidWatching {
+        saidWatching = true
+        announcer.say(Phrases.status(.watching))
+      }
       tellPipeline { await $0.streamStarted() }
     case .paused:
       activity = "Paused by the glasses"
@@ -506,6 +707,7 @@ final class SpotterModel {
     gate = nil
     dots = []
     isScanning = false
+    scanStartedAt = nil
     tellPipeline { await $0.streamStopped() }
   }
 
@@ -713,6 +915,8 @@ final class SpotterModel {
       guard camera != nil else { return }
       framesAnalyzed += 1
       gate = state
+      gateStats.add(state)
+      gateSummary = gateStats.summary
       dots = found
       if let image, let converted = PixelBridge.cgImage(from: image) {
         preview = UIImage(cgImage: converted)
@@ -721,20 +925,30 @@ final class SpotterModel {
       activity = text
     case .say(let text, let urgent):
       if urgent { announcer.sayNow(text) } else { announcer.say(text) }
+    case .coach(let text):
+      if speakHints { announcer.hint(text) }
     case .tick:
       announcer.tick()
+    case .found:
+      announcer.found()
     case .progress:
-      announcer.progress()
+      if workingSound { announcer.progress() }
     case .scanning(let running):
+      if running, !isScanning { scanStartedAt = Date() }
+      if !running { scanStartedAt = nil }
       isScanning = running
     case .requestsSent(let count):
       claudeRequests += count
-    case .spent(let dollars):
-      // Counted reply by reply, so a scan that was abandoned or dropped
-      // after some replies had arrived is still in the total.
-      sessionCost += dollars
+    case .spent:
+      // Read back reply by reply, so a scan that was abandoned or dropped
+      // after some replies had arrived is still in the total. The tables in
+      // Settings wait for the end of the scan: they go through every reply
+      // ever made.
+      refreshTotals()
     case .scanFinished(let record):
       history.insert(record, at: 0)
+      refreshSpending()
+      measureSavedScans()
     case .idleTimeout:
       stop()
     }
@@ -742,7 +956,8 @@ final class SpotterModel {
 
   /// The preview is only rendered while the app is on screen.
   func setOnScreen(_ onScreen: Bool) {
-    Task { await pipeline.setWantsPreview(onScreen) }
+    tellPipeline { await $0.setWantsPreview(onScreen) }
+    if !onScreen { saveKeys() }
   }
 
   /// The Scan now button: a scan whatever the gate says.
@@ -764,18 +979,230 @@ final class SpotterModel {
 
   /// The wearer's judgement of a scan, saved beside its photo for the evaluation set.
   func mark(_ id: ScanRecord.ID, as mark: ScanRecord.Mark?) {
-    guard let index = history.firstIndex(where: { $0.id == id }) else { return }
-    history[index].mark = mark
-    let record = history[index]
-    Task.detached { ScanStore.saveRecord(record) }
+    change(id) {
+      $0.mark = mark
+      if mark != .wrong { $0.wrongBecause = nil }
+    }
   }
 
-  private func applySettings() {
-    let settings = ScanSettings(
-      apiKey: activeKey, model: claudeModel, provider: provider, openRouterModel: openRouterModel,
-      queenMarked: queenMarked, markColour: markColour, automaticCapture: automaticCapture)
-    Task { await pipeline.apply(settings) }
+  /// What was really there, for a scan marked wrong.
+  func setWrongReason(_ id: ScanRecord.ID, to reason: WrongReason?) {
+    change(id) { $0.wrongBecause = reason }
   }
+
+  /// Searches a saved photo again: one that found no signal, or to hear what
+  /// another model says. It makes a scan of its own; the first is kept.
+  func searchAgain(_ record: ScanRecord) {
+    guard let url = ScanStore.photoURL(for: record) else { return }
+    announcer.prepare()
+    let pipeline = self.pipeline!
+    Task {
+      guard let data = await Task.detached(operation: { try? Data(contentsOf: url) }).value else {
+        reportText("That photo is no longer on the phone.")
+        return
+      }
+      await pipeline.scanLibraryPhoto(data, again: record)
+    }
+  }
+
+  /// The wearer's own words about a scan.
+  func setNote(_ id: ScanRecord.ID, to note: String) {
+    let note = note.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard note != scan(id)?.note ?? "" else { return }
+    change(id) { $0.note = note.isEmpty ? nil : note }
+  }
+
+  func scan(_ id: ScanRecord.ID) -> ScanRecord? {
+    history.first { $0.id == id } ?? earlier.first { $0.id == id }
+  }
+
+  private func change(_ id: ScanRecord.ID, _ body: (inout ScanRecord) -> Void) {
+    if let index = history.firstIndex(where: { $0.id == id }) {
+      body(&history[index])
+    } else if let index = earlier.firstIndex(where: { $0.id == id }) {
+      body(&earlier[index])
+    }
+    guard let record = scan(id) else { return }
+    onDisk { ScanStore.saveRecord(record) }
+  }
+
+  // MARK: Saved scans
+
+  /// Runs work on the scans folder, after any asked for before it.
+  private func onDisk(_ work: @escaping @Sendable () -> Void) {
+    let previous = diskOrder
+    diskOrder = Task.detached(priority: .utility) {
+      await previous?.value
+      work()
+    }
+  }
+
+  private func loadEarlierScans() {
+    Task {
+      let loaded = await Task.detached(priority: .utility) { ScanStore.load() }.value
+      // A scan made while the folder was being read is in `history` already.
+      let current = Set(history.map(\.id))
+      earlier = loaded.records.filter { !current.contains($0.id) }
+      unreadableScans = loaded.unreadable
+      findStrayPhotos()
+      delete(retention.expired(allScans))
+      measureSavedScans()
+    }
+  }
+
+  /// Deletes scans, photo and record, from the phone for good.
+  func delete(_ records: [ScanRecord]) {
+    guard !records.isEmpty else { return }
+    let ids = Set(records.map(\.id))
+    history.removeAll { ids.contains($0.id) }
+    earlier.removeAll { ids.contains($0.id) }
+    onDisk { records.forEach { ScanStore.delete($0) } }
+    measureSavedScans()
+  }
+
+  private func measureSavedScans() {
+    let previous = diskOrder
+    Task {
+      await previous?.value
+      savedBytes = await Task.detached(priority: .utility) { ScanStore.bytes() }.value
+    }
+  }
+
+  private func findStrayPhotos() {
+    Task {
+      strayPhotos = await Task.detached(priority: .utility) { ScanStore.strayPhotos() }.value
+    }
+  }
+
+  /// Deletes the photos that have no record.
+  func deleteStrayPhotos() {
+    let urls = strayPhotos
+    strayPhotos = []
+    onDisk { urls.forEach { try? FileManager.default.removeItem(at: $0) } }
+    measureSavedScans()
+  }
+
+  // MARK: Keys
+
+  private func keyTyped() {
+    keyCheck = nil
+    applySettings()
+    // The Keychain is written when typing pauses, not at every character.
+    keySave?.cancel()
+    keySave = Task { [weak self] in
+      try? await Task.sleep(nanoseconds: 600_000_000)
+      if !Task.isCancelled { self?.saveKeys() }
+    }
+  }
+
+  /// Also called when the app leaves the screen, in case typing had not paused.
+  private func saveKeys() {
+    guard keySave != nil else { return }
+    keySave?.cancel()
+    keySave = nil
+    KeyStore.save(KeyText.clean(apiKey))
+    KeyStore.save(KeyText.clean(openRouterKey), account: KeyStore.openRouterAccount)
+  }
+
+  /// Asks the provider whether the key works. Free.
+  func testKey() {
+    let key = activeKey, backend = scanSettings.backend
+    checkingKey = true
+    keyCheck = nil
+    Task {
+      let result = await ClaudeClient().check(apiKey: key, backend: backend)
+      checkingKey = false
+      // The key or the model may have been changed while this was out.
+      if key == activeKey, backend == scanSettings.backend { keyCheck = result }
+    }
+  }
+
+  // MARK: Asked for by hand
+
+  /// Says the last answer again, for when it was drowned out.
+  func repeatLastAnswer() {
+    guard let spoken = lastRecord?.spoken else { return }
+    announcer.prepare()
+    announcer.sayNow(spoken)
+  }
+
+  func startNewSpendingSession() {
+    ledger.resetSession()
+    applySettings()
+    refreshSpending()
+  }
+
+  /// Every setting as on a new install, apart from the keys and how long
+  /// scans are kept (resetting should neither lock the app out nor delete),
+  /// and the hive's name, which is not a preference.
+  func resetSettings() {
+    provider = .anthropic
+    openRouterModel = Tuning.openRouterDefaultModel
+    claudeModel = Tuning.defaultModel
+    queenMarked = true
+    markColour = .any
+    automaticCapture = true
+    photoPath = .automatic
+    checkPhotoQuality = true
+    speakHints = true
+    workingSound = true
+    briefSpeech = false
+    speechSpeed = .normal
+    sessionBudget = Tuning.defaultSessionBudget
+    monthBudget = Tuning.defaultMonthBudget
+  }
+
+  private var scanSettings: ScanSettings {
+    ScanSettings(
+      apiKey: activeKey, model: claudeModel, provider: provider, openRouterModel: openRouterModel,
+      queenMarked: queenMarked, markColour: markColour, automaticCapture: automaticCapture,
+      checkPhotoQuality: checkPhotoQuality,
+      budget: BudgetLimits(sessionDollars: max(sessionBudget, 0), monthDollars: max(monthBudget, 0)),
+      hive: hive, brief: briefSpeech)
+  }
+
+  /// Hands the settings to the pipeline, after any sent before: separate
+  /// tasks could arrive out of order and leave it on an older key or limit.
+  private func applySettings() {
+    let settings = scanSettings
+    tellPipeline { await $0.apply(settings) }
+    refreshSearchCost()
+  }
+
+  /// Reads the month and the days back from the ledger.
+  private func refreshSpending() {
+    refreshTotals()
+    dayCosts = ledger.dayTotals().map { DayCost(day: $0.day, dollars: $0.dollars) }
+    monthCosts = ledger.monthTotals().map { DayCost(day: $0.month, dollars: $0.dollars) }
+    passCosts = ledger.sessionTotals()
+    modelCosts = ledger.modelTotals().map { ModelCost(name: $0.backend, dollars: $0.dollars) }
+    projectedMonth = Budget.projectedMonth(monthCost, at: Date())
+    nextMonth = Budget.nextMonth(after: Date())
+  }
+
+  private func refreshTotals() {
+    monthCost = ledger.monthTotal
+    sessionCost = ledger.sessionTotal
+    refreshSearchCost()
+  }
+
+  /// This session's gate readings as CSV, for choosing the thresholds.
+  func measurementsCSV() -> String { gateStats.csv() }
+
+  /// What a search is expected to cost is the pipeline's to say, and has to be
+  /// asked after the settings it was last sent.
+  private func refreshSearchCost() {
+    let order = pipelineOrder, pipeline = self.pipeline!
+    Task {
+      await order?.value
+      searchCost = await pipeline.typicalSearchDollars()
+      searchesLeft = Budget.searchesLeft(
+        limits: scanSettings.budget, session: sessionCost, month: monthCost, perSearch: searchCost)
+    }
+  }
+
+  /// Dollars spent this session, month and day as CSV, reply by reply.
+  func spendingCSV() -> String { ledger.csv() }
 
   // MARK: Test mode (phone camera stands in for the glasses)
 
@@ -811,7 +1238,7 @@ final class SpotterModel {
     reportText(error.localizedDescription)
   }
 
-  private func reportText(_ message: String) {
+  func reportText(_ message: String) {
     errorMessage = message
     showError = true
   }

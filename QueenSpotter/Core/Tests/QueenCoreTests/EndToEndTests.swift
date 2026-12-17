@@ -206,6 +206,8 @@ final class EndToEndTests: XCTestCase {
         case .goQuiet: break
         case .dropQueuedScan: spoken.append(Phrases.status(.scanDropped))
         case .suggestStopStreaming: spoken.append(Phrases.status(.streamStopped))
+        case .refuseForBudget: spoken.append(Phrases.status(.budgetStopped))
+        case .pauseForSameScene: spoken.append(Phrases.status(.waitingForNewFrame))
         }
       }
     }
@@ -600,7 +602,7 @@ final class EndToEndTests: XCTestCase {
             ? Self.message(["view": "bees_on_comb"], stopReason: "refusal")
             : Self.locateReply(for: tile, of: photo.size, bees: [])
         },
-        "I couldn't check that photo."
+        "I couldn't check that photo. Try again."
       ),
       (
         "bad key",
@@ -620,7 +622,7 @@ final class EndToEndTests: XCTestCase {
       (
         "malformed answer",
         { _ in (200, Data("not json".utf8)) },
-        "I couldn't check that photo."
+        "I couldn't check that photo. Try again."
       ),
     ]
     // One gate run serves every case: the scheduler is a value, so each case

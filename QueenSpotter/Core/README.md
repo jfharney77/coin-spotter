@@ -44,7 +44,7 @@ The types are arranged so no package needs another package's file to compile or 
 
 ## The app's pipeline, tested here
 
-`Tests/QueenPipelineTests` drives the app's real `ScanPipeline` actor and `ClaudeClient`, with a fake camera, a fake JPEG codec and a fake network. The target `QueenPipeline` exists only for this: `Sources/QueenPipeline` holds two symbolic links, to `../App/ScanPipeline.swift` and `../App/ClaudeClient.swift`, which import nothing but Foundation and QueenCore. The app compiles the same two files into its own target, and `QueenPipeline` is in no product, so the app build never builds it. Keep those two files free of Apple-only imports, or `swift test` stops building on Linux.
+`Tests/QueenPipelineTests` drives the app's real `ScanPipeline` actor and `ClaudeClient`, with a fake camera, a fake JPEG codec and a fake network. The target `QueenPipeline` exists only for this: `Sources/QueenPipeline` holds symbolic links to `ScanPipeline.swift`, `ScanHistory.swift`, `ClaudeClient.swift` and `SpendLedger.swift` in `../App`, which import nothing but Foundation and QueenCore. The app compiles the same files into its own target, and `QueenPipeline` is in no product, so the app build never builds it. Keep those files free of Apple-only imports, or `swift test` stops building on Linux.
 
 ```
 $SWIFT test --filter QueenPipelineTests

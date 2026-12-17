@@ -76,6 +76,15 @@ def test_dry_run_end_to_end(tiles, tmp_path):
     for p in preds.values():
         for c in p["candidates"]:
             assert ("verify" in c) == (c["confidence"] in ("medium", "high"))
+    # Each request is timed the way the app times its own: one locate per
+    # image, then a verify per candidate checked, in the order they were sent.
+    for p in preds.values():
+        timings = p["request_timings"]
+        assert len(timings) == p["requests"]
+        assert timings[0]["pass"] == "locate" and all(t["pass"] == "verify" for t in timings[1:])
+        for t in timings:
+            assert 0 <= t["sent"] <= t["finished"] and t["seconds"] >= 0
+            assert t["input_tokens"] > 0 and "failure" not in t
     p1 = report["pass1"]["variants"][variant]["conditions"]["all"]["centre"]
     assert p1["queen_images"] == 7 and p1["no_queen_images"] == 3
     assert 0 < p1["recall"] <= 1
@@ -106,13 +115,14 @@ def test_request_shape_matches_the_spec(tiles, tmp_path):
     with Image.open(io.BytesIO(base64.standard_b64decode(image["source"]["data"]))) as im:
         assert text["text"] == f"Tile is {im.width} x {im.height}."
         assert max(im.size) <= 1792
-    second = next(c for c in client.calls if len(c["messages"][0]["content"]) == 3)
+    second = next(c for c in client.calls if len(c["messages"][0]["content"]) == 5)
+    assert [b["text"] for b in second["messages"][0]["content"][:4:2]] == ["Image 1:", "Image 2:"]
     sizes = []
-    for block in second["messages"][0]["content"][:2]:
+    for block in second["messages"][0]["content"][1:4:2]:
         with Image.open(io.BytesIO(base64.standard_b64decode(block["source"]["data"]))) as im:
             sizes.append(im.size)
     assert sizes[0] == (448, 448)
-    assert max(sizes[1]) <= 1024
+    assert sizes[1] == (1024, 1024)
     assert second["output_config"]["format"]["schema"] == run_eval.PASS2_SCHEMA
 
 
@@ -250,3 +260,13 @@ def test_real_sdk_sends_the_expected_request_to_a_local_stub(tiles, monkeypatch)
     assert image["source"]["type"] == "base64"
     for banned in ("thinking", "temperature", "tool_choice", "betas"):
         assert banned not in body
+
+
+def test_schemas_are_the_app_s_own():
+    """run_eval.py asks for the answer shape the app asks for: the schema
+    files are written from the Swift package (PromptsMirrorTests)."""
+    assert run_eval.PASS1_SCHEMA == json.loads((run_eval.PROMPTS_DIR / "pass1.schema.json").read_text())
+    assert run_eval.PASS1_SCHEMA["properties"]["candidates"]["items"]["required"] == [
+        "x", "y", "width", "height", "kind", "confidence", "reason"]
+    assert run_eval.PASS2_SCHEMA["required"] == ["label", "confidence", "mark_visible", "mark_colour", "reason"]
+    assert run_eval.PASS1_SCHEMA["additionalProperties"] is False

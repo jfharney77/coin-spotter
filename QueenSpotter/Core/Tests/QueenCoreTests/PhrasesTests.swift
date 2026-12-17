@@ -50,14 +50,19 @@ final class PhrasesTests: XCTestCase {
       (.possibleQueen(at(.lower, .centre), marked: true), "Possible marked queen, lower centre. Move closer and hold still."),
       // Can't tell: the reason, and what to change.
       (.cantTell(.blurry), "The photo was blurred. Hold still."),
+      (.cantTell(.tooDark), "The photo was too dark. Turn toward the light."),
+      (.cantTell(.tooBright), "The photo was too bright. Tilt the frame."),
       (.cantTell(.tooFar), "Too far to tell. Move closer."),
       (.cantTell(.tooClustered), "The bees are too clustered to tell. Move closer, or wait for them to spread out."),
       (.cantTell(.notAHive), "That doesn't look like a hive frame. Point at the comb."),
       (.cantTell(.noSignal), "No signal."),
-      (.cantTell(.requestFailed), "I couldn't check that photo."),
+      (.cantTell(.requestFailed), "I couldn't check that photo. Try again."),
       (.cantTell(.badKey), "The API key isn't working. Check it in Settings on the phone."),
       (.cantTell(.rateLimited), "Scan limit reached. Wait a few minutes."),
-      (.cantTell(.apiBusy), "Claude is busy. Try again in a minute."),
+      (.cantTell(.budgetReached), "Budget reached. That photo was not searched."),
+      (.cantTell(.apiBusy), "The service is busy. Try again in a minute."),
+      (.cantTell(.noCredit), "The account is out of credit. Add some to carry on."),
+      (.cantTell(.tooSlow), "The answer took too long. Try again."),
       (.cantTell(.noPhoto), "I couldn't take a photo."),
     ]
     for row in rows {
@@ -171,12 +176,29 @@ final class PhrasesTests: XCTestCase {
       (.batteryLow, "Glasses battery low"),
       (.scanLimitReached, "Scan limit reached for this hour"),
       (.noPhoto, "I couldn't take a photo"),
+      (.gettingPhoto, "Getting the photo"),
+      (.budgetNearlyUsed, "Eighty percent of the budget used"),
+      (.budgetMarkedOnly, "Budget reached. Marked queens only"),
+      (.budgetStopped, "Budget reached. Scanning stopped"),
+      (.waitingForNewFrame, "Same answer 3 times. Waiting for a new frame"),
+      (.watching, "Watching for comb"),
+      (.stoppedByProblem, "Streaming stopped. Check the phone"),
+      (.photoNotSaved, "That photo could not be saved"),
+      (.noKey, "No API key. Photos will not be searched"),
+      (.phoneBatteryLow, "Phone battery low"),
+      (.storageLow, "The phone is nearly full. Photos may not be saved"),
       (.testAnnouncement, "Queen Spotter test. Queen, likely. Upper right, near the edge."),
     ]
     XCTAssertEqual(Set(rows.map(\.status)), Set(SpokenStatus.allCases), "every status has a row")
     for row in rows {
       XCTAssertEqual(Phrases.status(row.status), row.spoken)
     }
+  }
+
+  func testSessionSummary() {
+    XCTAssertEqual(Phrases.sessionSummary(scans: 0, dollars: 0), "No scans")
+    XCTAssertEqual(Phrases.sessionSummary(scans: 1, dollars: 0.04), "1 scan, $0.04")
+    XCTAssertEqual(Phrases.sessionSummary(scans: 12, dollars: 1.2), "12 scans, $1.20")
   }
 
   func testDurationWords() {
@@ -233,14 +255,18 @@ final class PhrasesTests: XCTestCase {
     everything += everyVerdict.map { Phrases.sentence(for: Assessment(verdict: $0, honeyFrameHint: true)) }
     everything += GateReason.allCases.map { Phrases.coaching(for: $0) }
     everything += SpokenStatus.allCases.map { Phrases.status($0) }
+    everything.append(Phrases.sentence(for: Assessment(verdict: .notOnThisSide, sharpPartOnly: true)))
     for spoken in everything {
       let lower = spoken.lowercased()
       for phrase in absence {
         XCTAssertFalse(lower.contains(phrase), "\"\(spoken)\" contains \"\(phrase)\"")
       }
-      // The only sentence that says "no queen" says it was not seen, on this side.
+      // The only sentences that say "no queen" say she was not seen, on this
+      // side or on the part of it that could be searched.
       if lower.contains("no queen") {
-        XCTAssertTrue(spoken.hasPrefix("No queen seen on this side."), spoken)
+        XCTAssertTrue(
+          spoken.hasPrefix("No queen seen on this side.")
+            || spoken.hasPrefix("No queen seen in the sharp part of this side."), spoken)
       }
     }
     XCTAssertEqual(Phrases.sentence(for: .notOnThisSide), "No queen seen on this side.")

@@ -23,10 +23,13 @@ import hashlib
 import io
 import json
 import math
+import random
+import statistics
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -52,6 +55,10 @@ VERIFY_CROP_SIDE = 448
 VERIFY_CROP_SCALE = 2
 CONTEXT_CROP_SIDE = 1024
 CROP_JPEG_QUALITY = 90
+CROP_PADDING_GREY = 128
+# Answers are written to --out after every this many images, so a run that is
+# killed outright loses little of what it paid for.
+CHECKPOINT_EVERY = 20
 
 # Dollars per million tokens (input, output). Checked 2026-12-04 against the
 # published price list; pass --price-in/--price-out for any other model.
@@ -70,45 +77,34 @@ ASSUMED_OUTPUT_TOKENS_PASS2 = 600
 ASSUMED_PASS2_REQUESTS_PER_IMAGE = 1.0
 TEXT_OVERHEAD_TOKENS = 500
 
-PASS1_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "view": {"type": "string", "enum": ["bees_on_comb", "too_far", "too_blurry", "not_a_hive"]},
-        "comb": {"type": "string", "enum": ["brood", "honey", "pollen", "empty", "mixed", "unclear"]},
-        "candidates": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "x": {"type": "integer"},
-                    "y": {"type": "integer"},
-                    "width": {"type": "integer"},
-                    "height": {"type": "integer"},
-                    "kind": {"type": "string", "enum": ["queen", "drone", "unsure"]},
-                    "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
-                    "reason": {"type": "string"},
-                },
-                "required": ["x", "y", "width", "height", "kind", "confidence", "reason"],
-                "additionalProperties": False,
-            },
-        },
-    },
-    "required": ["view", "comb", "candidates"],
-    "additionalProperties": False,
-}
+# The answer schemas are the app's own, written to eval/prompts by the Swift
+# test PromptsMirrorTests (see eval/README.md). They are read from there so the
+# evaluation asks for the shape the app asks for.
+PROMPTS_DIR = Path(__file__).parent / "prompts"
 
-PASS2_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "label": {"type": "string", "enum": ["queen", "drone", "worker", "not_a_bee", "cannot_tell"]},
-        "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
-        "mark_visible": {"type": "boolean"},
-        "mark_colour": {"type": "string", "enum": ["white", "yellow", "red", "green", "blue", "none"]},
-        "reason": {"type": "string"},
-    },
-    "required": ["label", "confidence", "mark_visible", "mark_colour", "reason"],
-    "additionalProperties": False,
-}
+
+def load_schema(name: str) -> dict:
+    return json.loads((PROMPTS_DIR / name).read_text(encoding="utf-8"))
+
+
+PASS1_SCHEMA = load_schema("pass1.schema.json")
+PASS2_SCHEMA = load_schema("pass2.schema.json")
+
+def prompt_hash(*texts: str) -> str:
+    """Eight hex digits that change with the wording: FNV-1a over the UTF-8
+    bytes. Over the three files in eval/prompts it equals Prompts.version in
+    the app, which every saved scan carries."""
+    value = 2166136261
+    for text in texts:
+        for byte in text.encode("utf-8"):
+            value = ((value ^ byte) * 16777619) & 0xFFFFFFFF
+    return f"{value:08x}"
+
+
+def app_prompt_version() -> str:
+    return prompt_hash(*((PROMPTS_DIR / name).read_text(encoding="utf-8")
+                         for name in ("pass1.txt", "pass2.txt", "confirm_dot.txt")))
+
 
 # Stand-in wording so --dry-run and the tests work before eval/prompts exists.
 # A real run must name its prompt files; these are never sent to the API.
@@ -192,7 +188,10 @@ def build_pass1_request(model: str, effort: str, prompt: dict, jpeg: bytes, widt
 
 def build_pass2_request(model: str, effort: str, prompt: dict, close_jpeg: bytes, context_jpeg: bytes,
                         fallbacks: bool = True) -> dict:
-    content = [image_block(close_jpeg), image_block(context_jpeg),
+    # Each image is named before it, as the app does, because the prompt refers
+    # to them by name.
+    content = [{"type": "text", "text": "Image 1:"}, image_block(close_jpeg),
+               {"type": "text", "text": "Image 2:"}, image_block(context_jpeg),
                {"type": "text", "text": fill(prompt["user"], VERIFY_CROP_SIDE, VERIFY_CROP_SIDE)}]
     return _request(model, effort, prompt, content, PASS2_SCHEMA, fallbacks)
 
@@ -208,12 +207,17 @@ def send(client, kwargs: dict):
 # Pass 2 crops
 # ---------------------------------------------------------------------------
 
-def _window(centre: float, side: int, total: int) -> tuple[int, int]:
-    """A span of `side` pixels centred as nearly as the image allows."""
-    side = min(side, total)
-    start = int(round(centre - side / 2))
-    start = max(0, min(start, total - side))
-    return start, start + side
+def _centred_crop(im: Image.Image, cx: float, cy: float, side: int) -> Image.Image:
+    """A square centred on the point, grey where it runs off the image. The
+    app does the same (PixelImage.paddedCrop), because the prompt asks about
+    "the bee at the centre": a crop slid back inside the image would put a bee
+    near the border somewhere else in it."""
+    x0, y0 = math.floor(cx - side / 2 + 0.5), math.floor(cy - side / 2 + 0.5)
+    out = Image.new("RGB", (side, side), (CROP_PADDING_GREY,) * 3)
+    inside = (max(x0, 0), max(y0, 0), min(x0 + side, im.width), min(y0 + side, im.height))
+    if inside[2] > inside[0] and inside[3] > inside[1]:
+        out.paste(im.crop(inside), (inside[0] - x0, inside[1] - y0))
+    return out
 
 
 def _jpeg(im: Image.Image) -> bytes:
@@ -224,26 +228,25 @@ def _jpeg(im: Image.Image) -> bytes:
 
 def verify_crops(tile: Image.Image, candidate: dict) -> tuple[bytes, bytes]:
     """The close crop (448 x 448 at twice native size) and the context crop
-    (1024 x 1024 native, or the whole tile if it is smaller) for a candidate."""
+    (1024 x 1024 native) for a candidate, both centred on it."""
+    # A centre reported outside the image is brought to its border.
     cx = candidate["x"] + candidate["width"] / 2
     cy = candidate["y"] + candidate["height"] / 2
-    native = VERIFY_CROP_SIDE // VERIFY_CROP_SCALE
-    x0, x1 = _window(cx, native, tile.width)
-    y0, y1 = _window(cy, native, tile.height)
-    close = tile.crop((x0, y0, x1, y1)).resize(
-        ((x1 - x0) * VERIFY_CROP_SCALE, (y1 - y0) * VERIFY_CROP_SCALE), Image.BICUBIC)
-    x0, x1 = _window(cx, CONTEXT_CROP_SIDE, tile.width)
-    y0, y1 = _window(cy, CONTEXT_CROP_SIDE, tile.height)
-    context = tile.crop((x0, y0, x1, y1))
+    cx, cy = min(max(cx, 0), tile.width), min(max(cy, 0), tile.height)
+    close = _centred_crop(tile, cx, cy, VERIFY_CROP_SIDE // VERIFY_CROP_SCALE).resize(
+        (VERIFY_CROP_SIDE, VERIFY_CROP_SIDE), Image.BICUBIC)
+    context = _centred_crop(tile, cx, cy, CONTEXT_CROP_SIDE)
     return _jpeg(close), _jpeg(context)
 
 
 def candidates_to_verify(prediction: dict) -> list[int]:
-    """Indexes of the candidates above "low", highest confidence first, at most four."""
+    """Indexes of the candidates above "low", highest confidence first, at most
+    four. Drones go last, as in the app (Geometry.indicesToVerify): several sure
+    drones must not crowd out a possible queen."""
     rank = {"high": 0, "medium": 1}
-    indexed = [(rank[c.get("confidence")], i) for i, c in enumerate(prediction.get("candidates") or [])
+    indexed = [(c.get("kind") == "drone", rank[c.get("confidence")], i) for i, c in enumerate(prediction.get("candidates") or [])
                if c.get("confidence") in rank and scoring._box(c) is not None]
-    return [i for _, i in sorted(indexed)[:MAX_VERIFY_CANDIDATES]]
+    return [i for _, _, i in sorted(indexed)[:MAX_VERIFY_CANDIDATES]]
 
 
 # ---------------------------------------------------------------------------
@@ -458,17 +461,22 @@ def run_image(client, label: dict, image_path: Path, *, model: str, effort: str,
     with Image.open(io.BytesIO(jpeg)) as opened:
         tile = opened.convert("RGB")
     totals = {"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
-    result: dict = {"requests": 0, "dollars": 0.0, "fallback_used": False}
+    # request_timings mirrors the app's per-request timings (ScanTimings in
+    # the Swift package): seconds from the start of this image's scan.
+    result: dict = {"requests": 0, "dollars": 0.0, "fallback_used": False, "request_timings": []}
     started = time.monotonic()
 
-    def call(kwargs: dict, input_estimate: int):
+    def call(kwargs: dict, input_estimate: int, which: str):
         worst = (input_estimate * pin + MAX_TOKENS * pout) / 1e6
         if not budget.reserve(worst):
             return None, "budget"
         actual = 0.0
+        timing = {"pass": which, "sent": round(time.monotonic() - started, 2)}
+        result["request_timings"].append(timing)
         try:
             response = send(client, kwargs)
         except Exception as e:
+            timing["failure"] = type(e).__name__
             # A bad or unpermitted key fails every request the same way: stop the run.
             if type(e).__name__ in ("AuthenticationError", "PermissionDeniedError"):
                 raise
@@ -477,6 +485,8 @@ def run_image(client, label: dict, image_path: Path, *, model: str, effort: str,
             return None, f"{type(e).__name__}: {str(e)[:200]}"
         else:
             usage = usage_dict(response)
+            timing["input_tokens"] = usage["input_tokens"]
+            timing["output_tokens"] = usage["output_tokens"]
             actual = cost_of(usage, prices)
             for k in totals:
                 totals[k] += usage[k]
@@ -484,11 +494,13 @@ def run_image(client, label: dict, image_path: Path, *, model: str, effort: str,
             result["fallback_used"] = result["fallback_used"] or served_by_fallback(response)
             return parse_reply(response)
         finally:
+            timing["finished"] = round(time.monotonic() - started, 2)
+            timing["seconds"] = round(timing["finished"] - timing["sent"], 2)
             budget.settle(worst, actual)
             result["dollars"] += actual
 
     data, error = call(build_pass1_request(model, effort, pass1, jpeg, tile.width, tile.height, fallbacks),
-                       visual_tokens(tile.width, tile.height) + text_tokens(pass1))
+                       visual_tokens(tile.width, tile.height) + text_tokens(pass1), "locate")
     if error == "budget":
         return None
     if error:
@@ -501,7 +513,7 @@ def run_image(client, label: dict, image_path: Path, *, model: str, effort: str,
                 candidate = result["candidates"][index]
                 close, context = verify_crops(tile, candidate)
                 vdata, verror = call(build_pass2_request(model, effort, pass2, close, context, fallbacks),
-                                     PASS2_IMAGE_TOKENS + text_tokens(pass2))
+                                     PASS2_IMAGE_TOKENS + text_tokens(pass2), "verify")
                 if verror == "budget":
                     result["pass2_incomplete"] = True
                     break
@@ -521,9 +533,10 @@ def run(args: argparse.Namespace, client=None) -> dict:
     labels_path = Path(args.labels).resolve()
     labels = scoring.load_labels(labels_path)
     image_root = Path(args.image_root).resolve() if args.image_root else labels_path.parent
-    ids = sorted(labels)
-    if args.limit is not None:
-        ids = ids[: args.limit]
+    ids = select_ids(labels, split=args.split, sample=args.sample, limit=args.limit, seed=args.seed,
+                     only=read_ids(args.ids_file) if args.ids_file else None)
+    for warning in scoring.leaks(labels):
+        print(f"warning: {warning}", file=sys.stderr)
 
     pass1 = parse_named_prompts(args.pass1_prompt)
     pass2 = load_prompt(Path(args.pass2_prompt)) if args.pass2_prompt else None
@@ -540,6 +553,13 @@ def run(args: argparse.Namespace, client=None) -> dict:
         prices = (args.price_in, args.price_out)
     else:
         raise SystemExit(f"no price known for {args.model}; pass both --price-in and --price-out (dollars per million tokens)")
+
+    if args.estimate_only:
+        est = estimate(labels, ids, pass1 or {"placeholder": PLACEHOLDER_PASS1},
+                       None if args.no_pass2 else pass2 or PLACEHOLDER_PASS2, prices)
+        print(f"{len(ids)} images x {max(len(pass1), 1)} prompt variant(s) on {args.model}: expected about "
+              f"${est['expected_dollars']:.2f}, worst case ${est['worst_case_dollars']:.2f}. Nothing was sent.")
+        return {"estimate": est, "images": len(ids)}
 
     # --- The spend gate. Nothing below this block runs for real without it. ---
     if not args.dry_run:
@@ -570,8 +590,20 @@ def run(args: argparse.Namespace, client=None) -> dict:
     out_path = Path(args.out).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     predictions: dict[str, dict[str, dict]] = {}
+    identity = {
+        "prompts": {name: prompt_hash(p["system"], p["user"]) for name, p in pass1.items()},
+        "pass2_prompt": prompt_hash(pass2["system"], pass2["user"]) if pass2 else None,
+        "labels_hash": hashlib.sha256(labels_path.read_bytes()).hexdigest()[:12],
+    }
     if args.resume and out_path.exists():
-        predictions = json.loads(out_path.read_text()).get("variants", {})
+        earlier = json.loads(out_path.read_text())
+        problems = clashes(earlier.get("run", {}), identity["prompts"], identity["pass2_prompt"], identity["labels_hash"])
+        if problems:
+            raise SystemExit("refusing to resume: " + "; ".join(problems) + ". The scores would mix two different "
+                             "measurements. Use another --out.")
+        predictions = earlier.get("variants", {})
+        # Variants of the earlier run that are not in this one keep their hashes.
+        identity["prompts"] = {**earlier.get("run", {}).get("prompts", {}), **identity["prompts"]}
 
     started = time.monotonic()
     try:
@@ -588,23 +620,102 @@ def run(args: argparse.Namespace, client=None) -> dict:
                                            prices=prices, budget=budget, fallbacks=not args.no_fallbacks)
 
             with ThreadPoolExecutor(max_workers=max(args.concurrency, 1)) as pool:
-                for image_id, result in pool.map(work, todo):
-                    if result is not None:
-                        done[image_id] = result
+                futures = [pool.submit(work, image_id) for image_id in todo]
+                variant_started = time.monotonic()
+                try:
+                    for count, future in enumerate(as_completed(futures), 1):
+                        image_id, result = future.result()
+                        if result is not None:
+                            done[image_id] = result
+                        if count % CHECKPOINT_EVERY == 0:
+                            write_json(out_path, {"run": {"unfinished": True, **identity}, "variants": predictions})
+                            print(progress_line(count, len(todo), time.monotonic() - variant_started, budget.spent),
+                                  file=sys.stderr)
+                except BaseException:
+                    # A key that stopped working fails every request the same
+                    # way: do not start the images still waiting.
+                    for future in futures:
+                        future.cancel()
+                    raise
     finally:
         wall = time.monotonic() - started
         summary = summarise_run(predictions, budget, est, args, wall)
-        out_path.write_text(json.dumps({"run": summary, "variants": predictions}, indent=1) + "\n")
+        summary.update(identity)
+        for done in predictions.values():  # answers arrive in any order; the file is the same either way
+            for image_id in sorted(done):
+                done[image_id] = done.pop(image_id)
+        write_json(out_path, {"run": summary, "variants": predictions})
 
     report = {
         "run": summary,
         "pass1": scoring.score(labels, predictions, stage="pass1", iou_threshold=args.iou, centre_margin=args.centre_margin),
         "final": scoring.score(labels, predictions, stage="final", iou_threshold=args.iou, centre_margin=args.centre_margin)
         if pass2 else None,
+        "spoken": scoring.score(labels, predictions, stage="spoken", iou_threshold=args.iou, centre_margin=args.centre_margin)
+        if pass2 else None,
     }
     if args.report_dir:
         write_report(Path(args.report_dir).resolve(), report, args)
     return report
+
+
+def select_ids(labels: dict[str, dict], *, split: str | None, sample: int | None, limit: int | None,
+               seed: int, only: list[str] | None = None) -> list[str]:
+    """Which images to run. --limit takes the first N by name, which is one
+    source and often one video clip; --sample takes N at random, the same ones
+    for the same seed."""
+    ids = sorted(i for i in labels if split is None or labels[i].get("split") == split)
+    if only is not None:
+        unknown = sorted(set(only) - set(labels))
+        if unknown:
+            raise SystemExit(f"{len(unknown)} id(s) in --ids-file are not in the labels, such as {unknown[0]}")
+        ids = [i for i in ids if i in set(only)]
+        if not ids:
+            raise SystemExit("--ids-file leaves no image to run")
+    if split is not None and not ids:
+        raise SystemExit(f"no image in the labels has split '{split}'")
+    if sample is not None:
+        ids = sorted(random.Random(seed).sample(ids, min(max(sample, 0), len(ids))))
+    return ids if limit is None else ids[:limit]
+
+
+def read_ids(path: str) -> list[str]:
+    """One image id a line; blank lines and lines starting with # are skipped."""
+    lines = (line.strip() for line in Path(path).read_text().splitlines())
+    return [line for line in lines if line and not line.startswith("#")]
+
+
+def clashes(earlier: dict, prompts: dict[str, str], pass2: str | None, labels: str) -> list[str]:
+    """Why answers from an earlier run cannot be mixed with this one's: the same
+    variant name over different wording, or other labels under the same ids."""
+    out = [f"prompt '{name}' has changed" for name, digest in prompts.items()
+           if earlier.get("prompts", {}).get(name, digest) != digest]
+    if "pass2_prompt" in earlier and earlier["pass2_prompt"] != pass2:
+        out.append("the pass 2 prompt has changed")
+    if earlier.get("labels_hash", labels) != labels:
+        out.append("the labels have changed")
+    return out
+
+
+def progress_line(done: int, total: int, seconds: float, dollars: float) -> str:
+    left = seconds / done * (total - done)
+    return f"{done} of {total} images, ${dollars:.2f} so far, about {max(math.ceil(left / 60), 1)} min left"
+
+
+def write_json(path: Path, data: dict) -> None:
+    """Written beside the file and moved over it, so a kill half way through
+    leaves the last good copy."""
+    beside = path.with_name(path.name + ".part")
+    beside.write_text(json.dumps(data, indent=1) + "\n")
+    beside.replace(path)
+
+
+def quantiles(values: list[float]) -> tuple[float | None, float | None]:
+    """The median and the value nine in ten are at or under."""
+    if not values:
+        return None, None
+    ordered = sorted(values)
+    return round(statistics.median(ordered), 2), round(ordered[math.ceil(0.9 * len(ordered)) - 1], 2)
 
 
 def summarise_run(predictions: dict, budget: Budget, est: dict, args: argparse.Namespace, wall: float) -> dict:
@@ -613,6 +724,7 @@ def summarise_run(predictions: dict, budget: Budget, est: dict, args: argparse.N
         done = [p for p in preds.values()]
         ok = [p for p in done if not p.get("error")]
         n = len(done)
+        median, p90 = quantiles([p["seconds"] for p in ok if "seconds" in p])
         per_variant[variant] = {
             "images": n,
             "errors": n - len(ok),
@@ -620,12 +732,17 @@ def summarise_run(predictions: dict, budget: Budget, est: dict, args: argparse.N
             "dollars": round(sum(p.get("dollars", 0.0) for p in done), 4),
             "cents_per_image": round(100 * sum(p.get("dollars", 0.0) for p in done) / n, 3) if n else None,
             "seconds_per_image": round(sum(p.get("seconds", 0.0) for p in done) / n, 2) if n else None,
+            "seconds_median": median,
+            "seconds_p90": p90,
             "input_tokens": sum(p.get("usage", {}).get("input_tokens", 0) for p in done),
             "output_tokens": sum(p.get("usage", {}).get("output_tokens", 0) for p in done),
             "served_by_fallback": sum(1 for p in done if p.get("fallback_used")),
         }
     return {
         "dry_run": bool(args.dry_run),
+        "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "app_prompt_version": app_prompt_version(),
+        "split": args.split,
         "model": args.model,
         "effort": args.effort,
         "labels": str(Path(args.labels).resolve()),
@@ -648,19 +765,25 @@ def write_report(report_dir: Path, report: dict, args: argparse.Namespace) -> No
     run_info = report["run"]
     lines = [f"# Run: {args.model}, effort {args.effort}" + (" (DRY RUN, fake client, numbers mean nothing)" if args.dry_run else ""),
              "",
-             f"Labels: {run_info['labels']}",
+             f"Labels: {run_info['labels']}" + (f", split {run_info['split']}" if run_info["split"] else ""),
+             f"Finished {run_info['finished_at']}. Prompts: "
+             + ", ".join(f"{name} {digest}" for name, digest in run_info["prompts"].items())
+             + (f"; pass 2 {run_info['pass2_prompt']}" if run_info["pass2_prompt"] else "") + ".",
              "",
-             "| Variant | Images | Errors | Requests | Dollars | Cents per image | Seconds per image | Served by fallback |",
-             "|---|---|---|---|---|---|---|---|"]
+             "| Variant | Images | Errors | Requests | Dollars | Cents per image | Seconds per image | Median | 90th percentile | Served by fallback |",
+             "|---|---|---|---|---|---|---|---|---|---|"]
     for variant, v in run_info["variants"].items():
         lines.append(f"| {variant} | {v['images']} | {v['errors']} | {v['requests']} | {v['dollars']:.2f} "
-                     f"| {v['cents_per_image']} | {v['seconds_per_image']} | {v['served_by_fallback']} |")
+                     f"| {v['cents_per_image']} | {v['seconds_per_image']} | {v['seconds_median']} | {v['seconds_p90']} | {v['served_by_fallback']} |")
     if run_info["stopped_by_budget"]:
         lines += ["", "The run stopped early because the next request could have passed --max-dollars. "
                       "Rerun with --resume and a higher cap to finish it."]
     lines += ["", "## Pass 1 alone", "", scoring.to_markdown(report["pass1"]).split("\n", 2)[2]]
     if report["final"]:
         lines += ["", "## After pass 2 (final verdict)", "", scoring.to_markdown(report["final"]).split("\n", 2)[2]]
+    if report["spoken"]:
+        lines += ["", "## As spoken (two queens in one photo are 'possible' at most)", "",
+                  scoring.to_markdown(report["spoken"]).split("\n", 2)[2]]
     (report_dir / f"{stem}.md").write_text("\n".join(lines) + "\n")
 
 
@@ -678,6 +801,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--effort", choices=EFFORTS, default=DEFAULT_EFFORT, help=f"output_config.effort (default: {DEFAULT_EFFORT})")
     p.add_argument("--no-fallbacks", action="store_true", help="do not send the refusal-fallback beta and field")
     p.add_argument("--limit", type=int, help="only the first N image ids")
+    p.add_argument("--sample", type=int, help="N images at random, the same ones for the same --seed")
+    p.add_argument("--ids-file", help="only the image ids listed in this file, one a line (score.py --wrong-ids writes one)")
+    p.add_argument("--split", choices=("iterate", "holdout"), help="only images of this split")
+    p.add_argument("--estimate-only", action="store_true", help="print what the run would cost and stop; sends nothing")
     p.add_argument("--concurrency", type=int, default=4, help="images in flight at once (default: 4)")
     p.add_argument("--timeout", type=float, default=120.0, help="seconds before a request is abandoned (default: 120)")
     p.add_argument("--resume", action="store_true", help="keep answers already in --out and only run what is missing or errored")
@@ -688,13 +815,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--price-out", type=float, help="dollars per million output tokens, for a model not in the table")
     p.add_argument("--iou", type=float, default=scoring.DEFAULT_IOU)
     p.add_argument("--centre-margin", type=float, default=0.0)
-    p.add_argument("--seed", type=int, default=0, help="seed for the fake client in --dry-run")
+    p.add_argument("--seed", type=int, default=0, help="seed for --sample, and for the fake client in --dry-run")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     report = run(args)
+    if args.estimate_only:
+        return 0
     info = report["run"]
     word = "would have cost about" if args.dry_run else "spent"
     print(f"{'DRY RUN: ' if args.dry_run else ''}{word} ${info['dollars_this_invocation']:.2f} "

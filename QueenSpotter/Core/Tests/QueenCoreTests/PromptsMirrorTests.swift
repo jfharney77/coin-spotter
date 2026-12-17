@@ -6,7 +6,11 @@ import XCTest
 /// runs the text the app ships. `Prompts.mirror` is that text; this test
 /// writes the files on request and fails when the files there have drifted.
 ///
+/// The answer schemas are mirrored the same way (`pass1.schema.json`,
+/// `pass2.schema.json`), and `run_eval.py` reads them from there.
+///
 /// To write them: `QUEEN_PROMPTS_DIR=../eval/prompts swift test --filter PromptsMirrorTests`.
+/// CI sets `QUEEN_REQUIRE_MIRROR=1`, which turns a missing file into a failure.
 final class PromptsMirrorTests: XCTestCase {
 
   /// `QueenSpotter/eval/prompts`, found from this file's place in the package.
@@ -48,6 +52,14 @@ final class PromptsMirrorTests: XCTestCase {
     for entry in Prompts.mirror {
       try Data(entry.text.utf8).write(to: folder.appendingPathComponent(entry.file), options: .atomic)
     }
+    for entry in ClaudeRequests.schemaMirror {
+      try Data(ClaudeRequests.schemaFileText(entry.schema).utf8)
+        .write(to: folder.appendingPathComponent(entry.file), options: .atomic)
+    }
+  }
+
+  private var mirrorRequired: Bool {
+    !(ProcessInfo.processInfo.environment["QUEEN_REQUIRE_MIRROR"] ?? "").isEmpty
   }
 
   /// A mirrored file that exists must match. Files that have not been
@@ -56,12 +68,34 @@ final class PromptsMirrorTests: XCTestCase {
     var compared = 0
     for entry in Prompts.mirror {
       let url = evalPrompts.appendingPathComponent(entry.file)
-      guard let onDisk = try? String(contentsOf: url, encoding: .utf8) else { continue }
+      guard let onDisk = try? String(contentsOf: url, encoding: .utf8) else {
+        if mirrorRequired { XCTFail("\(entry.file) is missing from eval/prompts") }
+        continue
+      }
       compared += 1
       XCTAssertEqual(
         onDisk, entry.text,
         "\(entry.file) differs from Prompts.swift; regenerate with QUEEN_PROMPTS_DIR (see this file's header)")
     }
     if compared == 0 { throw XCTSkip("eval/prompts has no mirrored prompt files yet") }
+  }
+
+  /// The schema files are compared as JSON values, not as text, so the check
+  /// does not depend on how a platform's encoder spaces its output.
+  func testMirroredSchemasMatchWhenPresent() throws {
+    var compared = 0
+    for entry in ClaudeRequests.schemaMirror {
+      let url = evalPrompts.appendingPathComponent(entry.file)
+      guard let data = try? Data(contentsOf: url) else {
+        if mirrorRequired { XCTFail("\(entry.file) is missing from eval/prompts") }
+        continue
+      }
+      compared += 1
+      let onDisk = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? NSDictionary, entry.file)
+      XCTAssertEqual(
+        onDisk, entry.schema as NSDictionary,
+        "\(entry.file) differs from ClaudeRequests.swift; regenerate with QUEEN_PROMPTS_DIR (see this file's header)")
+    }
+    if compared == 0 { throw XCTSkip("eval/prompts has no mirrored schema files yet") }
   }
 }

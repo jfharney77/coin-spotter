@@ -5,12 +5,26 @@ name: Build Queen Spotter
 # Sideloadly, which signs it with your Apple ID.
 
 on:
+  # Any branch: a push that touches Queen Spotter is tested and built.
   push:
-    branches: [main, queenspotter]
     paths:
       - 'QueenSpotter/**'
       - '.github/workflows/build-queenspotter.yml'
+  # Monday morning, Linux jobs only: notices a runner's toolchain changing
+  # while nothing here is.
+  schedule:
+    - cron: '17 6 * * 1'
   workflow_dispatch:
+
+# A newer push to a branch makes the older build of it pointless, and Mac
+# minutes are the expensive ones.
+concurrency:
+  group: queenspotter-${{ github.ref }}
+  cancel-in-progress: true
+
+# Nothing here writes to the repository.
+permissions:
+  contents: read
 
 jobs:
   core-tests:
@@ -19,19 +33,56 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Test QueenCore
-        working-directory: QueenSpotter/Core
+      - name: Wiring check of the app sources
+        working-directory: QueenSpotter
+        run: python3 tools/lint_app.py
+
+      # Seconds, and catches broken syntax in the files only the Mac compiles.
+      # It cannot see type errors in code that imports Apple frameworks.
+      - name: Syntax check of the app sources
+        working-directory: QueenSpotter
         run: |
           swift --version
-          swift test
+          find App -name '*.swift' -print0 | xargs -0 swiftc -parse
+
+      - name: Build QueenCore with warnings as errors
+        working-directory: QueenSpotter/Core
+        run: swift build --build-tests -Xswiftc -warnings-as-errors
+
+      # QUEEN_REQUIRE_MIRROR: the prompt and schema files in eval/prompts must
+      # exist and match what the app sends (PromptsMirrorTests).
+      - name: Test QueenCore
+        working-directory: QueenSpotter/Core
+        env:
+          QUEEN_REQUIRE_MIRROR: '1'
+        run: swift test -Xswiftc -warnings-as-errors
+
+  eval-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Test the evaluation harness
+        working-directory: QueenSpotter/eval
+        run: uv run --python 3.12 pytest -q
 
   # Runs alongside the tests, not after them, so a build log is uploaded on
   # every run. A failing test still fails the workflow.
   build:
+    if: github.event_name != 'schedule'
     runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+
+      # The glasses SDK is the only package fetched; keep its checkout.
+      - uses: actions/cache@v4
+        with:
+          path: QueenSpotter/build/SourcePackages
+          key: queenspotter-packages-${{ hashFiles('QueenSpotter/project.yml', 'QueenSpotter/Core/Package.swift') }}
 
       - name: Select newest Xcode
         run: |
@@ -60,6 +111,18 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             build 2>&1 | tee xcodebuild.log
+
+      # The first errors, readable on the run's page without downloading the log.
+      - name: Summarise build errors
+        if: failure()
+        working-directory: QueenSpotter
+        run: |
+          {
+            echo '### Build errors'
+            echo '```'
+            grep -E 'error:|BUILD FAILED' xcodebuild.log | sort -u | head -40 || echo 'No error lines found in xcodebuild.log'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Package .ipa
         working-directory: QueenSpotter

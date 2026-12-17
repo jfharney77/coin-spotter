@@ -52,9 +52,10 @@ public enum Geometry {
   ///   to four) tiles. Two candidates from different tiles are taken to be
   ///   the same bee when their boxes overlap by at least
   ///   `Tuning.mergeMinOverlap` of the smaller box (see `overlapOfSmaller`).
-  ///   Two candidates from the same tile are never
-  ///   joined directly: Claude saw both in one image and called them two
-  ///   things.
+  ///   Two candidates from the same tile are joined only when they are nearly
+  ///   the same box (`Tuning.duplicateMinIoU`): Claude saw both in one image,
+  ///   so anything less is two bees. A bee boxed twice would otherwise count
+  ///   as two queens and cap the verdict at "possible".
   /// - "Same bee" is carried through chains (A matches B, B matches C), so
   ///   the groups do not depend on the order the tiles came back in.
   /// - A group becomes one candidate that keeps the box and the reason of
@@ -82,9 +83,11 @@ public enum Geometry {
     var group = Array(found.indices)
     for i in found.indices {
       for j in found.indices where j > i && group[i] != group[j] {
-        guard found[i].tileRect != found[j].tileRect,
-          overlapOfSmaller(found[i].box, found[j].box) >= Tuning.mergeMinOverlap
-        else { continue }
+        let same =
+          found[i].tileRect == found[j].tileRect
+          ? found[i].box.iou(found[j].box) >= Tuning.duplicateMinIoU
+          : overlapOfSmaller(found[i].box, found[j].box) >= Tuning.mergeMinOverlap
+        guard same else { continue }
         let from = group[j], to = group[i]
         for k in group.indices where group[k] == from { group[k] = to }
       }
@@ -193,15 +196,15 @@ public enum Geometry {
   /// Which merged candidates go to pass 2, as indices into `candidates`:
   /// those above `Tuning.verifyAboveConfidence`, strongest first, at most
   /// `Tuning.maxVerifyCandidates`. Pass 2 costs a request each, and a
-  /// low-confidence candidate is not worth one.
+  /// low-confidence candidate is not worth one. A bee pass 1 called a drone
+  /// goes last: several sure drones must not crowd out a possible queen.
   ///
   /// `candidates` is expected in the order `mergedCandidates` returns
   /// (strongest first); the order is kept.
   public static func indicesToVerify(in candidates: [ScanCandidate]) -> [Int] {
-    Array(
-      candidates.indices
-        .filter { candidates[$0].confidence > Tuning.verifyAboveConfidence }
-        .prefix(Tuning.maxVerifyCandidates))
+    let worthIt = candidates.indices.filter { candidates[$0].confidence > Tuning.verifyAboveConfidence }
+    let queensFirst = worthIt.filter { candidates[$0].kind != .drone } + worthIt.filter { candidates[$0].kind == .drone }
+    return Array(queensFirst.prefix(Tuning.maxVerifyCandidates))
   }
 
   // MARK: Grid position

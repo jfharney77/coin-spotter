@@ -117,6 +117,21 @@ Per variant and condition (`all`, and each `camera/distance/degradations`):
 
 `--stage final` scores the verdict after pass 2. It reads the `verify` object `run_eval.py` attaches to a candidate: positive if pass 2 says queen with high confidence or sees a paint mark on a queen; unsure if pass 2 says queen with less confidence, or cannot tell after a high-confidence pass 1; otherwise not a call. Rehearsal answers have no `verify`, so use the default `--stage pass1` for them.
 
+`--stage spoken` is `final` with one more of the app's rules: two queens in one photo are "possible" at most, so neither is a call. It is the closest to what the wearer hears.
+
+The report also gives, for each variant: precision (how often a call is right), how often the place named would be the right ninth of the picture, recall by the queen's length in pixels, recall with each source counted once, the weakest conditions, and how often each of pass 1's confidence words was right.
+
+    python score.py ... --csv report/x.csv --wrong-ids report/wrong.txt --min-recall 0.6 --max-false-alarms 0.1
+
+The last two make it exit with 3 when a variant falls short (centre match, all conditions together).
+
+### Looking closer
+
+    python tools/compare_runs.py --labels L --predictions report/a.json report/b.json
+    python tools/contact_sheet.py --labels L --predictions report/a.json --out report/wrong.jpg
+
+`compare_runs.py` counts the images two variants disagree on and says how likely that is by luck, once by image and once by source. Frames of one clip are not independent, so go by the second. `contact_sheet.py` puts every miss and false alarm on one picture.
+
 ## 3. The paid measurement
 
 `run_eval.py` sends every tile to the Claude API through the Anthropic Python SDK and spends real money. It will not send anything unless both `--confirm-spend` and `--max-dollars` are on the command line, and the budget must be approved by the wearer first (spec: about 15 cents an image on Opus 5.5).
@@ -140,11 +155,48 @@ The real run (do not run without an approved budget):
 - Credentials: `ant auth login`, or set `ANTHROPIC_API_KEY`. The key is read by the SDK and never written anywhere.
 - Before sending, it prints the expected and worst-case cost and refuses if the expected cost is above the cap. During the run each request reserves its worst-case cost (input plus 8000 output tokens) before it is sent, so the total cannot pass the cap. If the cap stops it, the exit code is 2; rerun with `--resume` and a higher cap to finish without paying twice.
 - Request shape, per the spec: `max_tokens` 8000; `output_config.effort` set explicitly; structured output through `output_config.format`; each image block carries `"transformations": {"oversized_image": "error"}`; on Opus 5.5 and Sonnet 5.5 the `server-side-fallback-2026-07-01` beta with `fallbacks: "default"` (Haiku 5.5 has no server-side fallback, so it is left off); no `thinking`, `temperature` or `tool_choice`. The SDK sends `anthropic-version: 2026-10-21`.
-- Pass 1: one request per tile. Pass 2: for each candidate above `low` (at most 4, highest confidence first), one request with a 448 x 448 crop at twice native size and a 1024 x 1024 context crop.
+- Pass 1: one request per tile. Pass 2: for each candidate above `low` (at most 4, highest confidence first, drones last), one request with a 448 x 448 crop at twice native size and a 1024 x 1024 context crop.
 - Cost is computed from each reply's `usage` at the prices in `PRICES` at the top of the file (Opus 5.5 $4/$20, Sonnet 5.5 $2/$10, Haiku 5.5 $0.10/$0.50 per million tokens in/out, checked 2026-12-04). Pass `--price-in` and `--price-out` for any other model.
 - Output: the predictions file (same format as above, plus `verify`, `usage`, `dollars` and `seconds` per image) and, with `--report-dir`, `<model>_<effort>.json` and `.md` holding cost and time per image, the pass 1 scores and the final scores.
 
 Prompt files are plain text. A line reading `---USER---` splits the system prompt (above) from the user message (below); without it the whole file is the user message. A `.json` file with `system` and `user` keys also works. `{width}` and `{height}` in the user text become the tile's pixel size. The user text is placed after the image.
+
+## Prompts and schemas come from the app
+
+`prompts/pass1.txt`, `pass2.txt`, `confirm_dot.txt` and the two answer schemas (`pass1.schema.json`, `pass2.schema.json`) are written from the Swift package, so the evaluation sends what the app sends. Do not edit them by hand. After changing `Prompts.swift` or a schema in `ClaudeRequests.swift`, regenerate them:
+
+    cd ../Core && QUEEN_PROMPTS_DIR=../eval/prompts swift test --filter PromptsMirrorTests
+
+CI fails when a file is missing or differs.
+
+Choosing what to run, and seeing the price first:
+
+    python run_eval.py --labels data/degraded/holdout/labels.json --out report/x.json --estimate-only
+    python run_eval.py ... --split holdout --sample 40 --seed 1
+
+`--sample` takes images at random, the same ones for the same seed. `--limit` takes the first by name, which is often a single video clip. `--ids-file` runs only the images listed in a file, such as the one `score.py --wrong-ids` writes. Answers are saved to `--out` every 20 images, so `--resume` works after a crash too. It refuses when a prompt or the labels have changed since, because the scores would mix two measurements. The summary records a hash of each prompt; `app_prompt_version` is the same figure the app keeps on every saved scan as its prompt version.
+
+## Splitting by source
+
+    python tools/split_by_group.py --manifest data/manifest.json --out data/manifest.grouped.json --max-per-group 6
+
+Puts every image of one source (the manifest's `group`: a video clip, a photo series) on the same side of the split, and with `--max-per-group` keeps evenly spaced frames of a long clip. It writes a new manifest and leaves the old one alone. `run_eval.py` and `score.py` warn when a source has images on both sides.
+
+Check the result before measuring on it:
+
+    python tools/check_manifest.py --manifest data/manifest.grouped.json
+
+It reports missing files, wrong sizes, bad boxes, and near-identical pictures on both sides of the split. On 2026-12-16 `data/manifest.json` had 17 such pairs and the grouped split none.
+
+## Photo sharpness
+
+    python tools/sharpness_table.py --out report/sharpness.md
+
+Measures the figure the app's photo check uses (`PhotoCheck.swift`) on the queen images, clean and motion-blurred, and reports what a threshold would catch. `Tuning.photoMinSharpness` was chosen from `report/sharpness.md`. Rerun it with `--threshold` after changing that value, and again once there are real glasses photos.
+
+## Request timings
+
+Each prediction carries `request_timings`: one entry per request with its pass (`locate` or `verify`), when it was sent and finished in seconds from the start of that image, and its token counts. The app records the same fields for each scan, so seconds per model here can be compared with what the phone sees.
 
 ## Phase 0 numbers
 

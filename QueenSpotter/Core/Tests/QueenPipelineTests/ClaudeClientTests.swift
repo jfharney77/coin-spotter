@@ -159,4 +159,52 @@ final class ClaudeClientTests: XCTestCase {
     struct Other: Error {}
     if case .failed = ClaudeClient.outcome(for: Other()) {} else { XCTFail("a non-URL error") }
   }
+
+  // MARK: Busy answers
+
+  private func busy(_ status: Int, retryAfter: String? = nil) -> TransportOutcome {
+    .reply(ClaudeHTTPReply(status: status, body: Data(), retryAfter: retryAfter))
+  }
+
+  func testABusyAnswerIsAskedAgain() async throws {
+    for status in [429, 500, 502, 503, 529] {
+      let calls = Locked(0)
+      var client = client([busy(status), .reply(ok)], calls: calls)
+      client.busyPause = 0.01
+      let trace = await client.sendTraced(request, queueUntil: Date().addingTimeInterval(5))
+      XCTAssertEqual(try trace.result.get().status, 200, "\(status)")
+      XCTAssertEqual(trace.tries, 2)
+    }
+  }
+
+  func testBusyForGoodIsReturnedAfterTheLastTry() async throws {
+    let calls = Locked(0)
+    var client = client([busy(529)], calls: calls)
+    client.busyPause = 0.01
+    let reply = try await client.send(request, queueUntil: Date().addingTimeInterval(5))
+    XCTAssertEqual(reply.status, 529)
+    XCTAssertEqual(calls.get(), 1 + Tuning.maxBusyRetries)
+  }
+
+  /// A wait that is too long, or ends after the deadline, is not started; nor
+  /// is an error that asking again cannot mend.
+  func testWhatIsNotAskedAgain() async throws {
+    for (outcome, deadline) in [
+      (busy(429, retryAfter: String(Int(Tuning.maxBusyWait) + 1)), 60.0), (busy(429, retryAfter: "2"), 1.0),
+      (busy(429), 0.0), (busy(400), 60.0), (busy(401), 60.0), (busy(402), 60.0), (busy(504), 60.0),
+    ] {
+      let calls = Locked(0)
+      _ = try await client([outcome], calls: calls).send(request, queueUntil: Date().addingTimeInterval(deadline))
+      XCTAssertEqual(calls.get(), 1, "\(outcome)")
+    }
+  }
+
+  func testKeyCheckReadsTheTransport() async {
+    func check(_ outcome: TransportOutcome) async -> KeyCheck {
+      await client([outcome], calls: Locked(0)).check(apiKey: "k", backend: .anthropic(.opus))
+    }
+    let results = [await check(.reply(ok)), await check(busy(401)), await check(.offline)]
+    XCTAssertEqual(results, [.works(dollarsLeft: nil), .rejected, .noConnection])
+    if case .failed = await check(.timedOut) {} else { XCTFail("timed out") }
+  }
 }

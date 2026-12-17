@@ -18,12 +18,30 @@ final class Announcer {
   private let synthesizer = AVSpeechSynthesizer()
   private var tickPlayer = Announcer.player(frequency: 1320, seconds: 0.07, volume: 0.6)
   private var progressPlayer = Announcer.player(frequency: 520, seconds: 0.14, volume: 0.2)
+  private var foundPlayer = Announcer.foundSound()
+  /// The sound for a queen is playing: the next sentence waits for it.
+  private var afterFoundSound = false
 
   /// `prepare()` has been called, so the session is this app's to keep alive.
   private var wanted = false
   /// The session was interrupted, or activating it failed, and it has not
   /// been taken back yet.
   private var needsActivation = true
+
+  /// How fast to speak, in `AVSpeechUtterance`'s units.
+  var rate = AVSpeechUtteranceDefaultSpeechRate
+  /// Called when sound starts going somewhere else, such as to the glasses.
+  var onOutputChange: ((String?) -> Void)?
+
+  /// The sentences are English, so on a phone set to another language they
+  /// need an English voice: its own would read them by the wrong rules.
+  private let voice: AVSpeechSynthesisVoice? =
+    AVSpeechSynthesisVoice.currentLanguageCode().hasPrefix("en") ? nil : AVSpeechSynthesisVoice(language: "en-US")
+
+  /// Where sound goes now, by name: "iPhone", or what the glasses are called.
+  static var outputName: String? {
+    AVAudioSession.sharedInstance().currentRoute.outputs.first?.portName
+  }
 
   /// The announcer lives as long as the app, so its observers are never removed.
   init() {
@@ -41,6 +59,10 @@ final class Announcer {
       forName: AVAudioSession.mediaServicesWereResetNotification, object: session, queue: .main
     ) { [weak self] _ in
       Task { @MainActor in self?.mediaServicesWereReset() }
+    }
+    _ = center.addObserver(forName: AVAudioSession.routeChangeNotification, object: session, queue: .main) {
+      [weak self] _ in
+      Task { @MainActor in self?.onOutputChange?(Announcer.outputName) }
     }
   }
 
@@ -82,6 +104,7 @@ final class Announcer {
     needsActivation = true
     tickPlayer = Announcer.player(frequency: 1320, seconds: 0.07, volume: 0.6)
     progressPlayer = Announcer.player(frequency: 520, seconds: 0.14, volume: 0.2)
+    foundPlayer = Announcer.foundSound()
     ensureActive()
   }
 
@@ -89,8 +112,20 @@ final class Announcer {
     guard !text.isEmpty else { return }
     ensureActive()
     let utterance = AVSpeechUtterance(string: text)
-    utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+    utterance.rate = rate
+    if let voice { utterance.voice = voice }
+    if afterFoundSound {
+      utterance.preUtteranceDelay = 0.4
+      afterFoundSound = false
+    }
     synthesizer.speak(utterance)
+  }
+
+  /// For hints about the view, which are only true now. One that cannot be
+  /// said at once is dropped: queued behind a verdict it would come out late
+  /// and wrong.
+  func hint(_ text: String) {
+    if !synthesizer.isSpeaking { say(text) }
   }
 
   /// Drops anything still waiting to be spoken, then speaks. For verdicts,
@@ -114,6 +149,13 @@ final class Announcer {
     play(progressPlayer)
   }
 
+  /// Two rising notes ahead of "marked queen" or "queen, likely": known for
+  /// what it is before the first word, over a smoker and a thousand bees.
+  func found() {
+    play(foundPlayer)
+    afterFoundSound = true
+  }
+
   private func play(_ player: AVAudioPlayer?) {
     guard let player else { return }
     ensureActive()
@@ -128,16 +170,25 @@ final class Announcer {
 
   // MARK: Tone generation
 
+  private static func foundSound() -> AVAudioPlayer? {
+    player(samples: samples(frequency: 880, seconds: 0.14) + samples(frequency: 1320, seconds: 0.2), volume: 0.6)
+  }
+
   private static func player(frequency: Double, seconds: Double, volume: Float) -> AVAudioPlayer? {
-    guard let player = try? AVAudioPlayer(data: tone(frequency: frequency, seconds: seconds)) else { return nil }
+    player(samples: samples(frequency: frequency, seconds: seconds), volume: volume)
+  }
+
+  private static func player(samples: Data, volume: Float) -> AVAudioPlayer? {
+    guard let player = try? AVAudioPlayer(data: wav(samples)) else { return nil }
     player.volume = volume
     player.prepareToPlay()
     return player
   }
 
-  /// A sine tone with a short fade in and out, as a 16-bit mono WAV file in memory.
-  private static func tone(frequency: Double, seconds: Double) -> Data {
-    let sampleRate = 44_100
+  private static let sampleRate = 44_100
+
+  /// A sine tone with a short fade in and out, as 16-bit samples.
+  private static func samples(frequency: Double, seconds: Double) -> Data {
     let count = Int(Double(sampleRate) * seconds)
     let fade = max(count / 8, 1)
     var samples = Data(capacity: count * 2)
@@ -148,7 +199,11 @@ final class Announcer {
       samples.append(UInt8(truncatingIfNeeded: sample))
       samples.append(UInt8(truncatingIfNeeded: sample >> 8))
     }
+    return samples
+  }
 
+  /// The samples as a mono WAV file in memory.
+  private static func wav(_ samples: Data) -> Data {
     func le32(_ value: Int) -> [UInt8] { (0..<4).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) } }
     func le16(_ value: Int) -> [UInt8] { (0..<2).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) } }
 

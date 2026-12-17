@@ -37,15 +37,43 @@ public enum SceneGate {
   /// - Returns: The failures in the order they should be coached, with the
   ///   raw measurements attached.
   public static func evaluate(current: PixelImage, previous: PixelImage?) -> GateState {
+    evaluate(current: current, since: previous.map(Glance.init)).state
+  }
+
+  /// What the steady test needs to remember of a frame: its brightness at the
+  /// gate's reduced size. Keeping this and not the frame saves shrinking the
+  /// same frame a second time when the next one arrives.
+  public struct Glance: Sendable, Hashable {
+    var size: PixelSize
+    var luma: [UInt8]
+
+    init(size: PixelSize, luma: [UInt8]) {
+      self.size = size
+      self.luma = luma
+    }
+
+    public init(_ frame: PixelImage) {
+      self.init(
+        size: frame.size, luma: frame.downscaled(maxSide: Tuning.gateAnalysisMaxSide).lumaPlane())
+    }
+  }
+
+  /// `evaluate(current:previous:)` for a caller that keeps the glance of each
+  /// frame: pass the last one in and keep the one returned.
+  ///
+  /// `wasOpen`: the gate was open at the frame before, which makes it easier
+  /// to keep open (`Tuning.gateSlack`).
+  public static func evaluate(
+    current: PixelImage, since previous: Glance?, wasOpen: Bool = false
+  ) -> (state: GateState, glance: Glance) {
     // Colour, sharpness and motion do not need full resolution, so they are
     // measured on a shrunk copy to keep the twice-a-second cost low.
     let small = current.downscaled(maxSide: Tuning.gateAnalysisMaxSide)
     let smallLuma = small.lumaPlane()
 
     var motion: Double?
-    if let previous, previous.width == current.width, previous.height == current.height {
-      let previousLuma = previous.downscaled(maxSide: Tuning.gateAnalysisMaxSide).lumaPlane()
-      motion = meanAbsoluteDifference(smallLuma, previousLuma)
+    if let previous, previous.size == current.size {
+      motion = meanAbsoluteDifference(smallLuma, previous.luma)
     }
 
     let metrics = GateMetrics(
@@ -57,7 +85,9 @@ public enum SceneGate {
       beeTexture: beeTextureEnergy(of: current),
       meanLuma: mean(smallLuma)
     )
-    return GateState(failures: failures(for: metrics), metrics: metrics)
+    return (
+      GateState(failures: failures(for: metrics, wasOpen: wasOpen), metrics: metrics),
+      Glance(size: current.size, luma: smallLuma))
   }
 
   /// Turns measurements into the list of failed tests, most useful to coach first.
@@ -71,15 +101,52 @@ public enum SceneGate {
   ///   Close comes last because a blurred or moving picture has no fine
   ///   texture either, so "Move closer" is only trustworthy once the picture
   ///   is sharp and still.
-  public static func failures(for metrics: GateMetrics) -> [GateReason] {
+  public static func failures(for metrics: GateMetrics, wasOpen: Bool = false) -> [GateReason] {
+    let floor = wasOpen ? 1 - Tuning.gateSlack : 1
+    let ceiling = wasOpen ? 1 + Tuning.gateSlack : 1
     var failed: [GateReason] = []
     if metrics.meanLuma < Tuning.tooDarkLuma { failed.append(.dark) }
     if metrics.meanLuma > Tuning.tooBrightLuma { failed.append(.bright) }
-    if metrics.combFraction < Tuning.combFraction { failed.append(.comb) }
-    if metrics.sharpness <= Tuning.minSharpness { failed.append(.sharp) }
-    if let motion = metrics.motion, motion >= Tuning.maxMotion { failed.append(.steady) }
-    if metrics.beeTexture < Tuning.minBeeTextureEnergy { failed.append(.close) }
+    if metrics.combFraction < Tuning.combFraction * floor { failed.append(.comb) }
+    if metrics.sharpness <= Tuning.minSharpness * floor { failed.append(.sharp) }
+    if let motion = metrics.motion, motion >= Tuning.maxMotion * ceiling { failed.append(.steady) }
+    if metrics.beeTexture < Tuning.minBeeTextureEnergy * floor { failed.append(.close) }
     return failed
+  }
+
+  // MARK: On screen
+
+  /// One measurement beside the threshold it is judged by, for the
+  /// Measurements panel: what is needed to set the thresholds on real frames.
+  public struct Reading: Sendable, Hashable, Identifiable {
+    public var name: String
+    public var value: String
+    public var needs: String
+    public var passes: Bool
+    public var id: String { name }
+  }
+
+  public static func readings(_ metrics: GateMetrics) -> [Reading] {
+    let failed = Set(failures(for: metrics))
+    func number(_ value: Double, _ places: Int) -> String { String(format: "%.\(places)f", value) }
+    return [
+      Reading(
+        name: "Comb in view", value: number(metrics.combFraction * 100, 0) + "%",
+        needs: "at least \(number(Tuning.combFraction * 100, 0))%", passes: !failed.contains(.comb)),
+      Reading(
+        name: "Sharpness", value: number(metrics.sharpness, 0),
+        needs: "above \(number(Tuning.minSharpness, 0))", passes: !failed.contains(.sharp)),
+      Reading(
+        name: "Movement", value: metrics.motion.map { number($0, 1) } ?? "first frame",
+        needs: "below \(number(Tuning.maxMotion, 1))", passes: !failed.contains(.steady)),
+      Reading(
+        name: "Bee texture", value: number(metrics.beeTexture, 2),
+        needs: "at least \(number(Tuning.minBeeTextureEnergy, 2))", passes: !failed.contains(.close)),
+      Reading(
+        name: "Brightness", value: number(metrics.meanLuma, 0),
+        needs: "\(number(Tuning.tooDarkLuma, 0)) to \(number(Tuning.tooBrightLuma, 0))",
+        passes: !failed.contains(.dark) && !failed.contains(.bright)),
+    ]
   }
 
   // MARK: Comb in view

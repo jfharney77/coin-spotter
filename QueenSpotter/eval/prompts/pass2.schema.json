@@ -1,0 +1,49 @@
+{
+  "additionalProperties" : false,
+  "properties" : {
+    "confidence" : {
+      "enum" : [
+        "high",
+        "medium",
+        "low"
+      ],
+      "type" : "string"
+    },
+    "label" : {
+      "enum" : [
+        "queen",
+        "drone",
+        "worker",
+        "not_a_bee",
+        "cannot_tell"
+      ],
+      "type" : "string"
+    },
+    "mark_colour" : {
+      "enum" : [
+        "white",
+        "yellow",
+        "red",
+        "green",
+        "blue",
+        "none"
+      ],
+      "type" : "string"
+    },
+    "mark_visible" : {
+      "type" : "boolean"
+    },
+    "reason" : {
+      "description" : "One short sentence naming what was seen.",
+      "type" : "string"
+    }
+  },
+  "required" : [
+    "label",
+    "confidence",
+    "mark_visible",
+    "mark_colour",
+    "reason"
+  ],
+  "type" : "object"
+}

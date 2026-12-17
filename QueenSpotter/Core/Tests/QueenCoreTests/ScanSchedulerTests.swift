@@ -33,13 +33,133 @@ final class ScanSchedulerTests: XCTestCase {
   }
 
   /// Runs one whole manual scan starting at `t`, ending in `verdict` one second later.
+  /// The default is not "no queen seen", so a run of these does not trip the
+  /// same-frame pause, which has tests of its own.
   @discardableResult
-  func manualScan(_ s: inout ScanScheduler, at t: TimeInterval, verdict: Verdict = .notOnThisSide) -> [Action] {
+  func manualScan(_ s: inout ScanScheduler, at t: TimeInterval, verdict: Verdict = .cantTell(.blurry)) -> [Action] {
     let started = s.handle(.manualTrigger, at: t)
     guard started == capture else { return started }
     XCTAssertEqual(s.handle(.captureFinished, at: t + 0.5), [])
     XCTAssertEqual(s.handle(.analysisFinished(verdict), at: t + 1), [.announce(verdict), .goQuiet])
     return started
+  }
+
+  // MARK: Budget and the same-frame pause
+
+  func testBudgetBlockRefusesAutomaticScansOnceAndManualOnesEveryTime() {
+    var s = ScanScheduler()
+    s.budgetBlocked = true
+    let answers = feed(&s, open, from: 0, to: 30)
+    XCTAssertEqual(answers.map(\.actions), [[.refuseForBudget]])
+    XCTAssertEqual(s.phase, .watching)
+    XCTAssertEqual(s.handle(.manualTrigger, at: 31), [.refuseForBudget])
+    XCTAssertEqual(s.handle(.manualTrigger, at: 32), [.refuseForBudget])
+    // Lifted (the limit was raised): scans start again, and a later block is said again.
+    s.budgetBlocked = false
+    XCTAssertEqual(s.handle(.gate(open), at: 33), capture)
+  }
+
+  /// One automatic scan: the gate opens at `t`, holds, the photo is taken and
+  /// ends in `verdict`, and then the gate wobbles shut for a moment (less
+  /// than a scene change), which ends the quiet spell.
+  func gateScan(_ s: inout ScanScheduler, at t: TimeInterval, verdict: Verdict) -> [Action] {
+    _ = s.handle(.gate(open), at: t)
+    let shot = t + Tuning.gateOpenTime + 0.1  // a little over, clear of rounding
+    let started = s.handle(.gate(open), at: shot)
+    guard started == capture else { return started }
+    _ = s.handle(.captureFinished, at: shot + 0.1)
+    _ = s.handle(.analysisFinished(verdict), at: shot + 0.2)
+    _ = s.handle(.gate(GateState(failures: [.steady])), at: shot + 0.5)
+    return started
+  }
+
+  /// Far enough apart for the wait between scans.
+  var scanSpacing: TimeInterval { Tuning.scanInterval + Tuning.gateOpenTime + 1 }
+
+  func testSameFrameScannedThreeTimesWithNothingFoundPausesAutomaticCapture() {
+    XCTAssertLessThan(0.5, Tuning.sceneChangeTime, "the wobble in gateScan must be shorter than a scene change")
+    var s = ScanScheduler()
+    var t: TimeInterval = 0
+    for scan in 1...Tuning.maxEmptyScansPerScene {
+      XCTAssertEqual(gateScan(&s, at: t, verdict: .notOnThisSide), capture, "scan \(scan)")
+      t += scanSpacing
+    }
+    // Open again and held: no fourth photo, and the pause is said once.
+    let answers = feed(&s, open, from: t, to: t + 60)
+    XCTAssertEqual(answers.map(\.actions), [[.pauseForSameScene]])
+    // The wearer can still ask.
+    XCTAssertEqual(s.handle(.manualTrigger, at: t + 61), capture)
+  }
+
+  func testTurningTheFrameEndsTheSameFramePause() {
+    var s = ScanScheduler()
+    var t: TimeInterval = 0
+    for _ in 1...Tuning.maxEmptyScansPerScene {
+      XCTAssertEqual(gateScan(&s, at: t, verdict: .notOnThisSide), capture)
+      t += scanSpacing
+    }
+    // The gate stays closed as long as a turned frame keeps it.
+    _ = feed(&s, noComb, from: t, to: t + Tuning.sceneChangeTime + 1)
+    t += Tuning.sceneChangeTime + 2
+    XCTAssertEqual(gateScan(&s, at: t, verdict: .notOnThisSide), capture)
+  }
+
+  func testAnyOtherVerdictResetsTheCount() {
+    var s = ScanScheduler()
+    var t: TimeInterval = 0
+    let verdicts: [Verdict] = [.notOnThisSide, .notOnThisSide, .cantTell(.tooFar), .notOnThisSide, .notOnThisSide]
+    for verdict in verdicts {
+      XCTAssertEqual(gateScan(&s, at: t, verdict: verdict), capture)
+      t += scanSpacing
+    }
+    XCTAssertEqual(gateScan(&s, at: t, verdict: .notOnThisSide), capture, "only two in a row so far")
+  }
+
+  // MARK: Retake after a blurred photo
+
+  func testRetakeSkipsTheWaitBetweenScans() {
+    var s = ScanScheduler()
+    let blurred = Verdict.cantTell(.blurry)
+    XCTAssertEqual(s.handle(.gate(open), at: 0), [])
+    XCTAssertEqual(s.handle(.gate(open), at: 1), capture)
+    XCTAssertEqual(s.handle(.captureFinished, at: 1.5), [])
+    XCTAssertEqual(s.handle(.analysisFinished(blurred), at: 1.6), [.announce(blurred), .goQuiet])
+    XCTAssertEqual(s.handle(.retakeRequested, at: 1.6), [])
+    XCTAssertEqual(s.phase, .watching)
+    // Sooner than the retake wait: nothing. After it, well inside `scanInterval`: a photo.
+    XCTAssertEqual(s.handle(.gate(open), at: 1 + Tuning.retakeInterval - 0.1), [])
+    XCTAssertEqual(s.handle(.gate(open), at: 1 + Tuning.retakeInterval), capture)
+    XCTAssertLessThan(Tuning.retakeInterval, Tuning.scanInterval)
+  }
+
+  func testAnOrdinaryRescanStillWaits() {
+    var s = ScanScheduler()
+    let possible = Verdict.possibleQueen(here, marked: false)
+    XCTAssertEqual(s.handle(.gate(open), at: 0), [])
+    XCTAssertEqual(s.handle(.gate(open), at: 1), capture)
+    XCTAssertEqual(s.handle(.captureFinished, at: 1.5), [])
+    XCTAssertEqual(s.handle(.analysisFinished(possible), at: 1.6), [.announce(possible), .goQuiet])
+    XCTAssertEqual(s.handle(.rescanRequested, at: 1.6), [])
+    XCTAssertEqual(s.handle(.gate(open), at: 1 + Tuning.retakeInterval), [])
+    XCTAssertEqual(s.handle(.gate(open), at: 1 + Tuning.scanInterval), capture)
+  }
+
+  func testRetakesAreLimitedPerScene() {
+    var s = ScanScheduler()
+    let blurred = Verdict.cantTell(.blurry)
+    var t: TimeInterval = 0
+    XCTAssertEqual(s.handle(.gate(open), at: t), [])
+    var photos = 0
+    for _ in 0..<(Tuning.maxAutomaticRescans + 3) {
+      t += Tuning.scanInterval
+      guard s.handle(.gate(open), at: t) == capture else { break }
+      photos += 1
+      _ = s.handle(.captureFinished, at: t + 0.1)
+      _ = s.handle(.analysisFinished(blurred), at: t + 0.2)
+      _ = s.handle(.retakeRequested, at: t + 0.2)
+    }
+    XCTAssertEqual(photos, 1 + Tuning.maxAutomaticRescans)
+    XCTAssertEqual(s.phase, .quiet)
   }
 
   // MARK: Capture after the gate holds open
@@ -310,6 +430,25 @@ final class ScanSchedulerTests: XCTestCase {
   }
 
   // MARK: Stop streaming
+
+  /// The same hint is spaced out after a few repeats; a different one, or the
+  /// gate opening, starts the count again.
+  func testTheSameHintIsSlowedDown() {
+    var s = ScanScheduler()
+    let quick = Tuning.coachingInterval, slow = Tuning.coachingSlowInterval
+    let last = quick * Double(Tuning.coachingRepeatsBeforeSlowing - 1)
+    let answers = feed(&s, noComb, from: 0, to: last + slow)
+    XCTAssertEqual(
+      answers.map(\.time),
+      (0..<Tuning.coachingRepeatsBeforeSlowing).map { Double($0) * quick } + [last + slow])
+    // Another hint does not wait for the slow interval.
+    let dark = GateState(failures: [.dark])
+    XCTAssertEqual(s.handle(.gate(dark), at: last + slow + quick), [.speakCoaching(.dark)])
+    // Nor does the first hint after the gate was open.
+    _ = s.handle(.gate(open), at: last + slow + quick + 0.1)
+    XCTAssertEqual(s.handle(.gate(noComb), at: last + slow + quick * 2), [.speakCoaching(.comb)])
+    XCTAssertEqual(s.handle(.gate(noComb), at: last + slow + quick * 3), [.speakCoaching(.comb)])
+  }
 
   func testSuggestsStoppingTheStreamAfterGateClosedLongEnough() {
     var s = ScanScheduler()

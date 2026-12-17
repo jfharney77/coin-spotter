@@ -286,6 +286,24 @@ public enum ClaudeRequests {
     "additionalProperties": false,
   ] }
 
+  /// The two schemas as files for `eval/prompts/`, so `run_eval.py` asks for
+  /// the answer shape the app asks for. `PromptsMirrorTests` writes them on
+  /// request and fails when a file there differs.
+  public static var schemaMirror: [(file: String, schema: [String: Any])] {
+    [
+      ("pass1.schema.json", locateSchema),
+      ("pass2.schema.json", verifySchema),
+    ]
+  }
+
+  /// A schema as the text of its mirror file: sorted keys, so the file does
+  /// not change from run to run.
+  public static func schemaFileText(_ schema: [String: Any]) -> String {
+    let data =
+      (try? JSONSerialization.data(withJSONObject: schema, options: [.prettyPrinted, .sortedKeys])) ?? Data()
+    return String(decoding: data, as: UTF8.self) + "\n"
+  }
+
   /// What `mark_colour` holds when there is no mark or its colour cannot be
   /// named. A plain enum value keeps the schema free of nullable types.
   static let noMarkColour = "none"
@@ -436,15 +454,31 @@ public enum ClaudeRequests {
     case 429, 529:
       // 529 is "overloaded": like a rate limit, the answer is to wait.
       return .rateLimited(retryAfter: retryAfterSeconds(retryAfter))
+    case 504:
+      // "timeout_error": it took too long on their side.
+      return .timedOut
     default:
-      return .http(status: status, message: errorMessage(from: body))
+      let message = errorMessage(from: body)
+      // An empty prepaid balance is documented as 402, but has also been
+      // answered as a 400 that says so in its message.
+      if message.lowercased().contains("credit balance is too low") {
+        return .http(status: 402, message: message)
+      }
+      return .http(status: status, message: message)
     }
   }
 
   /// The `error.message` of an API error body. Some errors come from a proxy
   /// in front of the API and are not JSON, so this never fails.
   static func errorMessage(from body: Data) -> String {
-    (try? JSONDecoder().decode(ErrorBody.self, from: body))?.error.message ?? "no details"
+    capped((try? JSONDecoder().decode(ErrorBody.self, from: body))?.error.message ?? "no details")
+  }
+
+  /// An error message cut to a length worth keeping on a scan's record. A
+  /// provider may quote the whole request back.
+  static func capped(_ message: String) -> String {
+    message.count > Tuning.maxErrorMessageLength
+      ? String(message.prefix(Tuning.maxErrorMessageLength)) + "..." : message
   }
 
   static func decodeAnswer<T: Decodable>(_ type: T.Type, from text: String) throws -> T {

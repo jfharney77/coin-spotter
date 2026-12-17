@@ -57,14 +57,26 @@ final class Rig: @unchecked Sendable {
   /// The fake network.
   let answer = Locked<@Sendable (SentRequest) async -> TransportOutcome>({ _ in .offline })
 
+  /// Real seconds the fake glasses take to hand over a photo.
+  let captureDelay = Locked<TimeInterval>(0)
+  /// The phone is full: photos cannot be written.
+  let saveFails = Locked(false)
+  /// What the pipeline has spent, as it keeps count.
+  let ledger: SpendLedger
+
   private(set) var pipeline: ScanPipeline!
 
-  init(apiKey: String = Rig.key, queenMarked: Bool = true, automaticCapture: Bool = true) async {
+  init(
+    apiKey: String = Rig.key, queenMarked: Bool = true, automaticCapture: Bool = true,
+    budget: BudgetLimits = .none, ledger: SpendLedger = SpendLedger(file: nil),
+    jpegFails: @escaping @Sendable (PixelRect) -> Bool = { _ in false }
+  ) async {
+    self.ledger = ledger
     let photos = self.photos
     let codec = ImageCodec(
       decode: { photos.get()[$0] },
       jpeg: { image, crop, _ in
-        guard crop.clamped(to: image.size) == crop else { return nil }
+        guard crop.clamped(to: image.size) == crop, !jpegFails(crop) else { return nil }
         return Data("jpeg \(crop.x) \(crop.y) \(crop.width) \(crop.height)".utf8)
       })
     let sent = self.sent, answer = self.answer
@@ -73,20 +85,29 @@ final class Rig: @unchecked Sendable {
       return await answer.get()(Rig.kind(of: request))
     })
     client.retryPause = 0.02
+    client.busyPause = 0.01
     let clock = self.clock, events = self.events, nextCapture = self.nextCapture, captures = self.captures
+    let captureDelay = self.captureDelay, saveFails = self.saveFails
     pipeline = ScanPipeline(
       codec: codec, client: client,
-      save: { record, _ in record },
+      save: { record, photo in
+        var record = record
+        record.photoFile = photo == nil || saveFails.get() ? nil : "saved"
+        return record
+      },
       clock: { clock.get() },
+      ledger: ledger,
       capture: {
         captures.change { $0 += 1 }
+        let delay = captureDelay.get()
+        if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
         return nextCapture.get()
       },
       emit: { event in events.change { $0.append(event) } })
     await pipeline.apply(
       ScanSettings(
         apiKey: apiKey, model: .opus, queenMarked: queenMarked, markColour: .any,
-        automaticCapture: automaticCapture))
+        automaticCapture: automaticCapture, budget: budget))
     await pipeline.setWantsPreview(false)
   }
 
@@ -132,8 +153,10 @@ final class Rig: @unchecked Sendable {
 
   var spoken: [String] {
     events.get().compactMap {
-      if case .say(let text, _) = $0 { return text }
-      return nil
+      switch $0 {
+      case .say(let text, _), .coach(let text): return text
+      default: return nil
+      }
     }
   }
 
@@ -288,8 +311,23 @@ enum Pictures {
     return image
   }()
 
-  /// A wax-coloured photo.
+  /// A photo of bees on wax: dark ellipses about the size of a worker, dense
+  /// enough that every part of it has sharp edges for the photo check.
   static func comb(width: Int, height: Int) -> PixelImage {
+    var image = PixelImage(width: width, height: height, fill: wax)
+    var generator = SeededGenerator(seed: UInt64(width * 31 + height))
+    for _ in 0..<(width * height / 1500) {
+      let x = generator.unit() * Double(width)
+      let y = generator.unit() * Double(height)
+      let angle = generator.unit() * Double.pi
+      image.fillEllipse(centreX: x, centreY: y, radiusX: 26, radiusY: 9, angle: angle, beeBrown)
+    }
+    return image
+  }
+
+  /// The same photo with nothing in it to focus on: plain wax, which the
+  /// photo check reads as blurred.
+  static func blurredComb(width: Int, height: Int) -> PixelImage {
     PixelImage(width: width, height: height, fill: wax)
   }
 

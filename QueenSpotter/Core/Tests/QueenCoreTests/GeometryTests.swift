@@ -157,14 +157,32 @@ final class GeometryTests: XCTestCase {
       ], photoSize: photo)
     XCTAssertEqual(apart.count, 2)
 
-    // Same tile, heavy overlap: Claude called them two things, so they stay two.
-    let close = first.offsetBy(dx: 5, dy: 5)
+    // Same tile, good overlap: Claude called them two things, so they stay two.
+    let close = first.offsetBy(dx: 15, dy: 20)
     XCTAssertGreaterThanOrEqual(Geometry.overlapOfSmaller(first, close), Tuning.mergeMinOverlap)
     let c = tiles[0].fromPhoto(close)
     let sameTile = Geometry.mergedCandidates(
       from: [reply(tiles[0], [candidate(a.x, a.y, a.width, a.height), candidate(c.x, c.y, c.width, c.height)])],
       photoSize: photo)
     XCTAssertEqual(sameTile.count, 2)
+
+    // Nearly the same box: one bee boxed twice, not two queens.
+    let copy = tiles[0].fromPhoto(first.offsetBy(dx: 5, dy: 5))
+    let twice = Geometry.mergedCandidates(
+      from: [reply(tiles[0], [candidate(a.x, a.y, a.width, a.height), candidate(copy.x, copy.y, copy.width, copy.height)])],
+      photoSize: photo)
+    XCTAssertEqual(twice.count, 1)
+  }
+
+  func testDronesDoNotCrowdAPossibleQueenOutOfTheSecondLook() {
+    func one(_ kind: CandidateKind, _ confidence: Confidence) -> ScanCandidate {
+      ScanCandidate(
+        box: Box(x: 1, y: 1, width: 9, height: 9), kind: kind, confidence: confidence, reason: "",
+        position: GridPosition(row: .middle, column: .centre))
+    }
+    let candidates = [one(.drone, .high), one(.drone, .high), one(.drone, .high), one(.drone, .high),
+      one(.queen, .medium), one(.unsure, .low)]
+    XCTAssertEqual(Geometry.indicesToVerify(in: candidates), [4, 0, 1, 2])
   }
 
   /// A queen's box is long and thin, so two tiles that box the same bee a

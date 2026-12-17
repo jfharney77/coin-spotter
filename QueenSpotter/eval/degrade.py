@@ -370,6 +370,7 @@ def degrade_entry(entry: dict, image_path: Path, *, mode: str, source: str, dist
                     "height": th,
                     "source_id": entry["id"],
                     "split": entry.get("split"),
+                    "group": entry.get("group"),
                     "source": entry.get("source"),
                     "licence": entry.get("licence"),
                     "has_drones": entry.get("has_drones"),

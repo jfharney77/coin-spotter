@@ -14,6 +14,15 @@ struct ScanPhotoView: View {
 
   @State private var image: UIImage?
 
+  /// Pictures already decoded, so scrolling History back and forth does not
+  /// read them again. The system empties it when memory is short.
+  private static let cache: NSCache<NSString, UIImage> = {
+    let cache = NSCache<NSString, UIImage>()
+    cache.countLimit = 120
+    cache.totalCostLimit = 64_000_000
+    return cache
+  }()
+
   var body: some View {
     Group {
       if let image {
@@ -39,7 +48,8 @@ struct ScanPhotoView: View {
     .task(id: record.id) {
       image = await Self.load(record, maxPixelSize: maxPixelSize)
     }
-    .accessibilityLabel("Scan photo. \(record.spoken)")
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel("Scan photo. \(record.spoken) \(record.picturedMarks)")
   }
 
   private var aspectRatio: CGFloat {
@@ -61,6 +71,18 @@ struct ScanPhotoView: View {
         .stroke(candidate.box == chosen ? Color.green : Color.yellow, lineWidth: candidate.box == chosen ? 3 : 2)
         .frame(width: candidate.box.width * sx + 12, height: candidate.box.height * sy + 12)
         .position(x: candidate.box.midX * sx, y: candidate.box.midY * sy)
+      // Numbered as in the list under the photo. Too small to read in a row
+      // of the History list, so left out there.
+      if maxPixelSize >= 1000 {
+        Text("\(index + 1)")
+          .font(.caption.bold())
+          .foregroundStyle(.white)
+          .padding(.horizontal, 4)
+          .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 4))
+          .position(
+            x: candidate.box.midX * sx,
+            y: max(candidate.box.minY * sy - 16, 10))
+      }
     }
     if let dot = record.result.dot?.dot {
       Circle()
@@ -72,9 +94,53 @@ struct ScanPhotoView: View {
 
   private static func load(_ record: ScanRecord, maxPixelSize: Int) async -> UIImage? {
     guard let url = ScanStore.photoURL(for: record) else { return nil }
-    return await Task.detached(priority: .userInitiated) {
+    let key = "\(record.id.uuidString) \(maxPixelSize)" as NSString
+    if let known = cache.object(forKey: key) { return known }
+    let loaded = await Task.detached(priority: .userInitiated) {
       PixelBridge.thumbnail(at: url, maxPixelSize: maxPixelSize).map { UIImage(cgImage: $0) }
     }.value
+    if let loaded, let pixels = loaded.cgImage {
+      cache.setObject(loaded, forKey: key, cost: pixels.bytesPerRow * pixels.height)
+    }
+    return loaded
+  }
+}
+
+/// The photo filling the screen, to pinch larger and drag about: a queen is a
+/// few points long when the whole frame is in view.
+struct ZoomedPhotoView: View {
+  let record: ScanRecord
+  @Environment(\.dismiss) private var dismiss
+  @State private var zoom: CGFloat = 1
+  /// The zoom when the current pinch began.
+  @State private var settled: CGFloat = 1
+
+  var body: some View {
+    NavigationStack {
+      GeometryReader { geometry in
+        ScrollView([.horizontal, .vertical]) {
+          ScanPhotoView(record: record, maxPixelSize: 4096)
+            .frame(width: geometry.size.width * zoom)
+        }
+        .simultaneousGesture(
+          MagnifyGesture()
+            .onChanged { zoom = min(max(settled * $0.magnification, 1), 8) }
+            .onEnded { _ in settled = zoom })
+      }
+      .navigationTitle("Photo")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .topBarLeading) {
+          Button(zoom > 1 ? "Whole photo" : "Enlarge") {
+            zoom = zoom > 1 ? 1 : 4
+            settled = zoom
+          }
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+          Button("Done") { dismiss() }
+        }
+      }
+    }
   }
 }
 

@@ -161,6 +161,7 @@ final class OpenRouterRequestsTests: XCTestCase {
     // 403 is moderation on OpenRouter, so the message is kept and the key is not blamed.
     XCTAssertEqual(failure(403, "Input flagged"), .http(status: 403, message: "Input flagged"))
     XCTAssertEqual(failure(429, "Rate limited", retryAfter: "7"), .rateLimited(retryAfter: 7))
+    XCTAssertEqual(failure(408, "Timed out"), .timedOut)
     XCTAssertEqual(failure(503, "No provider"), .http(status: 503, message: "No provider"))
     let notJSON = try? LLMRequests.parseVerify(backend: backend, status: 500, body: Data("oops".utf8))
     XCTAssertNil(notJSON)

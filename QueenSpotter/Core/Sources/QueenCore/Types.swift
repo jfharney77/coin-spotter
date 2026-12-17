@@ -589,13 +589,33 @@ public struct ScanResult: Sendable, Hashable, Codable {
   public var failure: ClaudeFailure?
   /// Tokens the scan spent.
   public var usage: TokenUsage
+  /// What the phone made of the photo before sending anything; nil when the
+  /// check did not run (a stream frame, or the check switched off).
+  public var photoCheck: PhotoAssessment?
+  /// Pass 1 tiles left out because they lay wholly in blurred comb.
+  public var softTilesDropped: Int
+  /// The full search was not run because the spending limit was reached.
+  public var skippedForBudget: Bool
+  /// Pass 1 candidates left out because their box was unusable. A steady
+  /// non-zero count means the prompt needs work.
+  public var droppedCandidates: Int
+  /// A second look that got no usable answer. The candidate it was about has
+  /// not been ruled out, so the scan cannot end as "no queen seen".
+  public var verifyFailure: ClaudeFailure?
+  /// Tiles the model called too blurry or too far while others were good.
+  public var unclearTiles: Int = 0
+  /// The mark the wearer said their queen carries; nil when they said she has
+  /// none, and in older scans.
+  public var expectedMark: MarkColour?
 
   public init(
     time: TimeInterval, photoSize: PixelSize,
     candidates: [ScanCandidate] = [], dot: DotConfirmation? = nil,
     view: ViewKind = .beesOnComb, comb: CombKind = .unclear,
     failure: ClaudeFailure? = nil, usage: TokenUsage = .zero,
-    finishedTime: TimeInterval? = nil, dotOnly: Bool = false
+    finishedTime: TimeInterval? = nil, dotOnly: Bool = false,
+    photoCheck: PhotoAssessment? = nil, softTilesDropped: Int = 0, skippedForBudget: Bool = false,
+    droppedCandidates: Int = 0
   ) {
     self.time = time
     self.finishedTime = finishedTime
@@ -607,10 +627,14 @@ public struct ScanResult: Sendable, Hashable, Codable {
     self.comb = comb
     self.failure = failure
     self.usage = usage
+    self.photoCheck = photoCheck
+    self.softTilesDropped = softTilesDropped
+    self.skippedForBudget = skippedForBudget
+    self.droppedCandidates = droppedCandidates
   }
 
-  /// `finishedTime` and `dotOnly` were added after the first saved scans, so
-  /// a record without them still decodes.
+  /// `finishedTime`, `dotOnly`, `photoCheck`, `softTilesDropped`,
+  /// `skippedForBudget` and `droppedCandidates` were added after the first saved scans, so a record without them still decodes.
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     time = try c.decode(TimeInterval.self, forKey: .time)
@@ -623,6 +647,13 @@ public struct ScanResult: Sendable, Hashable, Codable {
     comb = try c.decode(CombKind.self, forKey: .comb)
     failure = try c.decodeIfPresent(ClaudeFailure.self, forKey: .failure)
     usage = try c.decode(TokenUsage.self, forKey: .usage)
+    photoCheck = try c.decodeIfPresent(PhotoAssessment.self, forKey: .photoCheck)
+    softTilesDropped = try c.decodeIfPresent(Int.self, forKey: .softTilesDropped) ?? 0
+    skippedForBudget = try c.decodeIfPresent(Bool.self, forKey: .skippedForBudget) ?? false
+    droppedCandidates = try c.decodeIfPresent(Int.self, forKey: .droppedCandidates) ?? 0
+    verifyFailure = try c.decodeIfPresent(ClaudeFailure.self, forKey: .verifyFailure)
+    unclearTiles = try c.decodeIfPresent(Int.self, forKey: .unclearTiles) ?? 0
+    expectedMark = try c.decodeIfPresent(MarkColour.self, forKey: .expectedMark)
   }
 
   /// When this scan stopped being "now": the end of its analysis, or its
@@ -636,6 +667,10 @@ public struct ScanResult: Sendable, Hashable, Codable {
 public enum CantTellReason: String, Sendable, Hashable, Codable, CaseIterable {
   /// Photo blurred. "Hold still".
   case blurry
+  /// The photo itself is too dark to search.
+  case tooDark
+  /// The photo itself is washed out by glare or direct sun.
+  case tooBright
   /// Bees too small in the photo. "Move closer".
   case tooFar
   /// Bees piled on each other so bodies cannot be told apart.
@@ -650,8 +685,15 @@ public enum CantTellReason: String, Sendable, Hashable, Codable, CaseIterable {
   case badKey
   /// Out of scans for the hour (the app's own limit).
   case rateLimited
-  /// The API answered 429 or 529: rate limited or overloaded on its side.
+  /// The spending limit is reached: only a paint dot is still checked.
+  case budgetReached
+  /// The API answered 429, 529 or another server error: rate limited,
+  /// overloaded or down on its side.
   case apiBusy
+  /// The account with the provider has no credit left.
+  case noCredit
+  /// The request was sent and no answer came in time.
+  case tooSlow
   /// The glasses delivered no photo, only a stream frame, which is searched
   /// for a paint dot and nothing else.
   case noPhoto
@@ -709,12 +751,28 @@ public struct Assessment: Sendable, Hashable, Codable {
   public var rescan: Bool
   /// The candidate behind a positive verdict, for drawing its box; nil otherwise.
   public var candidate: ScanCandidate?
+  /// "No queen seen" covers only the sharp part of the photo: tiles in
+  /// blurred comb were left out. Optional so scans saved before it decode.
+  public var sharpPartOnly: Bool?
+  /// The place comes from an earlier photo of this side; the newest did not
+  /// show her.
+  public var earlierSighting: Bool?
+  /// Where a second bee that might be the queen is, when it is another cell.
+  public var alsoAt: GridPosition?
+  /// The colour of the paint mark seen, when it is worth saying: the wearer
+  /// asked for any colour, or for a different one (`expectedColour`).
+  public var markColour: MarkColour?
+  public var expectedColour: MarkColour?
 
-  public init(verdict: Verdict, honeyFrameHint: Bool = false, rescan: Bool = false, candidate: ScanCandidate? = nil) {
+  public init(
+    verdict: Verdict, honeyFrameHint: Bool = false, rescan: Bool = false, candidate: ScanCandidate? = nil,
+    sharpPartOnly: Bool? = nil
+  ) {
     self.verdict = verdict
     self.honeyFrameHint = honeyFrameHint
     self.rescan = rescan
     self.candidate = candidate
+    self.sharpPartOnly = sharpPartOnly
   }
 }
 
@@ -734,10 +792,32 @@ public enum SpokenStatus: String, Sendable, Hashable, Codable, CaseIterable {
   case batteryLow
   /// The hourly scan limit (`Tuning.maxScansPerHour`) is used up.
   case scanLimitReached
+  /// The photo is taking a while to arrive from the glasses.
+  case gettingPhoto
+  /// `Tuning.budgetWarnFraction` of a spending limit is used.
+  case budgetNearlyUsed
+  /// A spending limit is reached; paint dots are still checked.
+  case budgetMarkedOnly
+  /// Spending has stopped altogether.
+  case budgetStopped
+  /// Several scans of the same frame side found nothing; waiting for a new one.
+  case waitingForNewFrame
   /// The glasses did not deliver a photo.
   case noPhoto
   /// Settings, "play a test announcement".
   case testAnnouncement
+  /// The stream began and frames are being checked.
+  case watching
+  /// Streaming ended on an error whose details are on the phone.
+  case stoppedByProblem
+  /// The scan's photo could not be written to the phone.
+  case photoNotSaved
+  /// Streaming began with no API key, so nothing can be searched.
+  case noKey
+  /// The phone's own battery is low.
+  case phoneBatteryLow
+  /// The phone is nearly full: photos will soon not be saved.
+  case storageLow
 }
 
 // MARK: - Claude

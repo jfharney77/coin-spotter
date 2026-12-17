@@ -32,6 +32,10 @@ public struct ScanScheduler: Sendable, Hashable {
     /// Evidence asked for another photo of the same frame side
     /// (`Assessment.rescan`). Send it straight after `.analysisFinished`.
     case rescanRequested
+    /// The photo was blurred and nothing was sent: take another, without the
+    /// usual wait between scans. Send it straight after `.analysisFinished`,
+    /// in place of `.rescanRequested`.
+    case retakeRequested
     /// A Claude request got no answer because there is no network.
     case networkFailure
     /// The stream started or restarted. Forget what the gate was doing before.
@@ -59,6 +63,11 @@ public struct ScanScheduler: Sendable, Hashable {
     case dropQueuedScan
     /// The gate has been closed a long time: stop streaming and say so.
     case suggestStopStreaming
+    /// A scan was asked for and the spending limit forbids it: say so.
+    case refuseForBudget
+    /// Several scans of this frame side found nothing. Say that automatic
+    /// capture is waiting for a new frame.
+    case pauseForSameScene
   }
 
   /// Where the scheduler is in the scan cycle.
@@ -84,6 +93,32 @@ public struct ScanScheduler: Sendable, Hashable {
   /// rule carry on as usual.
   public var automaticCapture = true
 
+  /// The spending limit forbids any scan. Set by the app from its ledger. An
+  /// automatic scan is refused aloud once per spell; a manual one every time,
+  /// because the wearer asked.
+  public var budgetBlocked = false {
+    didSet { if !budgetBlocked { budgetRefusalSaid = false } }
+  }
+  private var budgetRefusalSaid = false
+
+  /// Scans for which the glasses sent no photo, in a row. Set by the app.
+  public var photoFailures = 0
+
+  /// Why automatic scans are held: the provider turned the key away, or the
+  /// account is empty. Every further scan would fail the same way. Ends when
+  /// the settings change or a scan the wearer asked for goes better.
+  public private(set) var heldFor: CantTellReason?
+
+  /// Scans in a row with the same empty answer and no long closed spell of
+  /// the gate between them, which is how a turned frame shows.
+  private var emptyStreak = 0
+  private var lastEmpty: Verdict?
+  /// Scan now was pressed inside the interval between scans: start as soon as
+  /// it is over.
+  private var manualWaiting = false
+  /// The pause for `emptyStreak` has been announced.
+  private var samePauseSaid = false
+
   /// When the gate last went from closed to open, or nil while it is closed.
   private var gateOpenSince: TimeInterval?
   /// When the gate last went from open to closed, or nil while it is open.
@@ -93,6 +128,10 @@ public struct ScanScheduler: Sendable, Hashable {
 
   /// When the scheduler last asked the app to speak (coaching or a verdict).
   private var lastSpokeAt: TimeInterval?
+  /// The last hint given and how many times running, with no open gate and
+  /// no other hint between.
+  private var lastHint: GateReason?
+  private var hintRepeats = 0
   /// Start times of scans inside the rolling window, oldest first.
   private var scanStarts: [TimeInterval] = []
   /// The hourly limit has been announced since the last scan started.
@@ -104,8 +143,21 @@ public struct ScanScheduler: Sendable, Hashable {
   private var offlineSince: TimeInterval?
   /// Automatic rescans taken for the current scene.
   private var rescansUsed = 0
+  /// The next scan may start after `retakeInterval` instead of `scanInterval`.
+  private var retakeSoon = false
 
   public init() {}
+
+  /// The key, provider or model was changed: automatic scans may try again.
+  public mutating func settingsChanged() { heldFor = nil }
+
+  /// Seconds until the hourly limit lets another scan start; nil when it
+  /// would now.
+  public func limitLifts(at now: TimeInterval) -> TimeInterval? {
+    let recent = scanStarts.filter { now - $0 < Tuning.scanRateWindow }
+    guard recent.count >= Tuning.maxScansPerHour else { return nil }
+    return Tuning.scanRateWindow - (now - recent[recent.count - Tuning.maxScansPerHour])
+  }
 
   // MARK: The one entry point
 
@@ -146,6 +198,9 @@ public struct ScanScheduler: Sendable, Hashable {
     case .rescanRequested:
       requestRescan()
 
+    case .retakeRequested:
+      if requestRescan() { retakeSoon = true }
+
     case .networkFailure:
       // "No signal" is said once per scan, however many requests fail.
       if phase == .analysing, offlineSince == nil {
@@ -160,9 +215,16 @@ public struct ScanScheduler: Sendable, Hashable {
       gateOpenSince = nil
       gateClosedSince = nil
       stopSuggested = false
+      lastHint = nil
+      hintRepeats = 0
+      manualWaiting = false
 
     case .tick:
       break
+    }
+
+    if manualWaiting, phase == .watching || phase == .quiet, !isWithin(interval(manual: true), of: scanStarts.last, at: now) {
+      actions += startScan(at: now, announceLimit: true, manual: true)
     }
 
     actions += analysisTimers(at: now)
@@ -178,9 +240,17 @@ public struct ScanScheduler: Sendable, Hashable {
       if gateOpenSince == nil { gateOpenSince = now }
       gateClosedSince = nil
       stopSuggested = false
+      lastHint = nil
+      hintRepeats = 0
     } else {
       if gateClosedSince == nil { gateClosedSince = now }
       gateOpenSince = nil
+      // Closed this long is a frame being turned or swapped, not a wobble:
+      // what the last side's scans found says nothing about this one.
+      if let closedSince = gateClosedSince, now - closedSince >= Tuning.sceneChangeTime {
+        emptyStreak = 0
+        samePauseSaid = false
+      }
     }
   }
 
@@ -192,6 +262,7 @@ public struct ScanScheduler: Sendable, Hashable {
     if phase == .quiet, !gate.isOpen {
       phase = .watching
       rescansUsed = 0
+      retakeSoon = false
     }
     guard phase == .watching else { return [] }
 
@@ -199,8 +270,17 @@ public struct ScanScheduler: Sendable, Hashable {
       // Rule: capture once the gate has held open for `gateOpenTime`. A single
       // good frame is not enough: the wearer may be passing through a good
       // position, and the photo would be blurred.
-      guard automaticCapture, now - openSince >= Tuning.gateOpenTime else { return [] }
-      return startScan(at: now, announceLimit: !limitAnnounced)
+      guard automaticCapture, heldFor == nil, now - openSince >= Tuning.gateOpenTime else { return [] }
+      // Rule: the same frame side scanned `maxEmptyScansPerScene` times with
+      // nothing found is not scanned again by itself. A gate that wobbles
+      // shut and open would otherwise pay for the same answer all day.
+      if emptyStreak >= Tuning.maxEmptyScansPerScene {
+        guard !samePauseSaid else { return [] }
+        samePauseSaid = true
+        lastSpokeAt = now
+        return [.pauseForSameScene]
+      }
+      return startScan(at: now, announceLimit: !limitAnnounced, manual: false)
     }
 
     // Rule: stop streaming after the gate has been closed for
@@ -216,8 +296,15 @@ public struct ScanScheduler: Sendable, Hashable {
     // Rule: coach at most once every `coachingInterval`. More often than that
     // is nagging, and the wearer needs time to act on the last hint. The
     // interval also runs from a verdict, so coaching never talks over one.
-    if let reason = gate.reason, !isWithin(Tuning.coachingInterval, of: lastSpokeAt, at: now) {
+    // The same hint over and over says nothing new, so it is then spaced out.
+    if let reason = gate.reason {
+      let repeats = reason == lastHint ? hintRepeats : 0
+      let interval =
+        repeats >= Tuning.coachingRepeatsBeforeSlowing ? Tuning.coachingSlowInterval : Tuning.coachingInterval
+      guard !isWithin(interval, of: lastSpokeAt, at: now) else { return [] }
       lastSpokeAt = now
+      lastHint = reason
+      hintRepeats = repeats + 1
       return [.speakCoaching(reason)]
     }
     return []
@@ -230,17 +317,33 @@ public struct ScanScheduler: Sendable, Hashable {
   /// exist to cap cost.
   private mutating func manualScan(at now: TimeInterval) -> [Action] {
     guard phase == .watching || phase == .quiet else { return [] }
-    return startScan(at: now, announceLimit: true)
+    return startScan(at: now, announceLimit: true, manual: true)
   }
 
   /// Starts a scan if the rate limits allow it.
   ///
   /// - Parameter announceLimit: Whether to say so when the hourly limit is
   ///   what stops the scan.
-  private mutating func startScan(at now: TimeInterval, announceLimit: Bool) -> [Action] {
+  private mutating func startScan(at now: TimeInterval, announceLimit: Bool, manual: Bool) -> [Action] {
+    // Rule: no scan once the spending limit forbids it.
+    if budgetBlocked {
+      manualWaiting = false
+      guard manual || !budgetRefusalSaid else { return [] }
+      budgetRefusalSaid = true
+      lastSpokeAt = now
+      return [.refuseForBudget]
+    }
+
     // Rule: at most one scan every `scanInterval`. Blocked silently: the wait
     // is short and the scan simply starts a moment later.
-    if isWithin(Tuning.scanInterval, of: scanStarts.last, at: now) { return [] }
+    // A retake after a blurred photo waits only `retakeInterval`: that photo
+    // was never sent, so the interval's job of capping cost does not apply.
+    // A button press is remembered, so it is not a press that did nothing.
+    if isWithin(interval(manual: manual), of: scanStarts.last, at: now) {
+      if manual { manualWaiting = true }
+      return []
+    }
+    manualWaiting = false
 
     // Rule: at most `maxScansPerHour` in any rolling hour, a hard ceiling on
     // what a session can cost. Said once, not on every blocked frame.
@@ -253,10 +356,22 @@ public struct ScanScheduler: Sendable, Hashable {
     }
 
     scanStarts.append(now)
+    retakeSoon = false
     limitAnnounced = false
     phase = .capturing
     // The tick tells the wearer the photo is being taken, so they hold still.
     return [.playTick, .capturePhoto]
+  }
+
+  /// Seconds that must lie between this scan's start and the last one's.
+  private func interval(manual: Bool) -> TimeInterval {
+    if retakeSoon { return Tuning.retakeInterval }
+    // The glasses are not sending photos. Asking every few seconds wears
+    // their battery down and says "I couldn't take a photo" all day.
+    if !manual, photoFailures >= 2 {
+      return min(Tuning.scanInterval * pow(2, Double(min(photoFailures, 10) - 1)), Tuning.maxPhotoFailureWait)
+    }
+    return Tuning.scanInterval
   }
 
   // MARK: Finishing a scan
@@ -265,6 +380,19 @@ public struct ScanScheduler: Sendable, Hashable {
     phase = .quiet
     offlineSince = nil
     lastSpokeAt = now
+    switch verdict {
+    case .notOnThisSide, .cantTell(.tooFar), .cantTell(.tooClustered), .cantTell(.notAHive):
+      emptyStreak = verdict == lastEmpty ? emptyStreak + 1 : 1
+      lastEmpty = verdict
+    default:
+      emptyStreak = 0
+      lastEmpty = nil
+    }
+    switch verdict {
+    case .cantTell(.badKey): heldFor = .badKey
+    case .cantTell(.noCredit): heldFor = .noCredit
+    default: heldFor = nil
+    }
     return [.announce(verdict), .goQuiet]
   }
 
@@ -273,10 +401,12 @@ public struct ScanScheduler: Sendable, Hashable {
   /// The rescan still waits for the gate to hold open and for the rate limits,
   /// and there are at most `maxAutomaticRescans` per scene so an unresolvable
   /// "possible" cannot loop for ever.
-  private mutating func requestRescan() {
-    guard phase == .quiet, rescansUsed < Tuning.maxAutomaticRescans else { return }
+  @discardableResult
+  private mutating func requestRescan() -> Bool {
+    guard phase == .quiet, rescansUsed < Tuning.maxAutomaticRescans else { return false }
     rescansUsed += 1
     phase = .watching
+    return true
   }
 
   // MARK: Timers while analysing
